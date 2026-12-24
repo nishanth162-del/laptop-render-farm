@@ -71,7 +71,7 @@ This is made for a home network. Do not open its port to the internet.
 
 | What you see | What to do |
 | --- | --- |
-| A laptop cannot open the web page | Is it on the same network? On the manager, search Windows for **Allow an app through Windows Firewall** and tick **Private** for `python.exe`. Some guest Wi-Fi networks keep devices apart. |
+| A laptop cannot open the web page | Is it on the same network? On the manager, search Windows for **Allow an app through Windows Firewall** and tick **Private** for `python.exe`. Also check that your Wi-Fi is not set to Public: **Settings > Network & internet > Wi-Fi > (your network) > Private network**. Some guest Wi-Fi networks keep devices apart. |
 | "This job needs Blender 5.0 and no connected laptop has it" | Install that version. Several versions can be installed side by side. |
 | "Every connected laptop failed" | The reason is shown under the job. "Out of memory" means that the scene is too big for that graphics card: tick **Processor only** for that laptop, or make the textures smaller. |
 | A laptop never becomes free | Its line on the web page says why. A game controller or a shaky mouse can count as somebody using it. |

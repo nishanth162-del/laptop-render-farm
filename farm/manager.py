@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import idle
-from .common import (DEFAULT_PORT, PROTOCOL, ROOT, WINDOWS, blender_command, clean_code, find_blenders,
+from .common import (DEFAULT_PORT, PROTOCOL, ROOT, WINDOWS, blender_command, clean_code, find_blenders, is_zip,
                      lan_ip, log, make_code, newest, quiet_process, read_json, replace, sha256,
                      sha256_file, sign, signature_ok, unpack_project, write_json)
 from .jobs import Farm
@@ -161,7 +161,7 @@ class Manager:
 
     def project_inside(self, package, name):
         """Name of the .blend in an upload."""
-        if zipfile.is_zipfile(package):
+        if is_zip(package):
             with zipfile.ZipFile(package) as z:
                 blends = [x.replace("\\", "/") for x in z.namelist()
                           if x.lower().endswith(".blend") and not x.startswith("__MACOSX")]
@@ -173,7 +173,7 @@ class Manager:
             head = f.read(7)
         if not (head == b"BLENDER" or head[:4] == b"\x28\xb5\x2f\xfd" or head[:2] == b"\x1f\x8b"):
             raise Problem("This is not a Blender project. Choose a .blend file, or a .zip that holds one.")
-        return re.sub(r"[^\w\-. ]", "_", Path(name).stem)[:80].strip(". ") + ".blend" or "project.blend"
+        return (re.sub(r"[^\w\-. ]", "_", Path(name).stem)[:80].strip(". ") or "project") + ".blend"
 
     def new_job(self, name, upload, sha, blender, wishes):
         if blender not in self.blenders:

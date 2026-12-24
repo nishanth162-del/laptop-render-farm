@@ -128,7 +128,7 @@ function laptopView(laptop) {
       make("p", { className: "quiet" }, make("small", {}, about.join(" · ")))),
     make("div", { className: "controls" },
       make("label", {}, "Render", mode),
-      s.mode === "idle" && make("label", {}, "After minutes unused",
+      s.mode === "idle" && make("label", {}, "After (minutes)",
         make("input", { type: "number", min: 1, max: 240, value: s.idle_minutes, onchange: e => save({ idle_minutes: Number(e.target.value) }) })),
       tick("battery", "On battery too"), tick("cpu_only", "Processor only"),
       !laptop.online && make("button", { type: "button", onclick: () => act(`laptops/${laptop.id}/remove`) }, "Remove")));

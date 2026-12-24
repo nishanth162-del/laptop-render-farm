@@ -102,13 +102,20 @@ def remove_tree(path):
     shutil.rmtree(path, ignore_errors=True)
 
 
+def is_zip(path):
+    """Looks at the start too: a .blend can hold bytes near its end that look like a zip."""
+    import zipfile
+    with open(path, "rb") as f:
+        return f.read(2) == b"PK" and zipfile.is_zipfile(path)
+
+
 def unpack_project(package, blend, target):
     """Put an uploaded .blend, or a .zip holding one, into the folder `target`."""
     import zipfile
     target = Path(target)
     remove_tree(target)
     target.mkdir(parents=True)
-    if not zipfile.is_zipfile(package):
+    if not is_zip(package):
         shutil.copyfile(package, target / blend)
         return
     base = target.resolve()
