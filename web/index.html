@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Render farm</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<noscript>This page needs JavaScript.</noscript>
+
+<main id="login" hidden>
+  <form id="login-form" class="panel narrow">
+    <h1>Render farm</h1>
+    <label>Password
+      <input id="password" autocomplete="current-password" autocapitalize="characters" required>
+    </label>
+    <p class="quiet">It is shown in the manager's window.</p>
+    <button class="main">Sign in</button>
+    <p id="login-error" class="bad" role="alert"></p>
+  </form>
+</main>
+
+<main id="farm" hidden>
+  <header>
+    <h1>Render farm</h1>
+    <p id="summary" class="quiet" aria-live="polite"></p>
+  </header>
+  <p id="offline" class="notice" role="alert" hidden>The manager is not answering. Is its window still open?</p>
+
+  <section aria-labelledby="new-title">
+    <h2 id="new-title">New render</h2>
+    <form id="new-form" class="panel">
+      <label id="drop" class="drop">
+        <input id="file" type="file" accept=".blend,.zip" required>
+        <span id="file-name">Choose a .blend file, or drop it here</span>
+        <small class="quiet">Pack textures into it first: File &gt; External Data &gt; Pack Resources. A .zip with the .blend and its files works too.</small>
+      </label>
+      <div class="fields">
+        <label>First frame <input name="start" inputmode="numeric" placeholder="From the file"></label>
+        <label>Last frame <input name="end" inputmode="numeric" placeholder="From the file"></label>
+        <label>Size % <input name="percent" inputmode="numeric" placeholder="From the file"></label>
+        <label>Samples <input name="samples" inputmode="numeric" placeholder="From the file"></label>
+        <label id="blender-field" hidden>Blender <select name="blender"></select></label>
+      </div>
+      <label id="scripts-field" class="tick" hidden>
+        <input type="checkbox" name="scripts" value="1">
+        <span>Let Python scripts inside this project run. Only for projects you made yourself.</span>
+      </label>
+      <div class="row">
+        <button class="main">Add to the farm</button>
+        <span id="upload-note" class="quiet" role="status"></span>
+      </div>
+    </form>
+  </section>
+
+  <section aria-labelledby="jobs-title">
+    <h2 id="jobs-title">Renders</h2>
+    <div id="jobs"></div>
+  </section>
+
+  <section aria-labelledby="laptops-title">
+    <div class="row between">
+      <h2 id="laptops-title">Laptops</h2>
+      <button id="add-laptop" type="button">Add a laptop</button>
+    </div>
+    <div id="laptops"></div>
+  </section>
+</main>
+
+<dialog id="join">
+  <h2>Add a laptop</h2>
+  <ol>
+    <li>Install Blender on that laptop, the same version as here (<b id="join-blender"></b>).</li>
+    <li>On that laptop, open <b id="join-url"></b> in a browser and sign in with <b id="join-password"></b>.</li>
+    <li>There, press this button, open the downloaded zip and choose <b>Extract all</b>.
+      <p><a class="button main" href="/api/laptop-app.zip" download>Download the laptop app</a></p></li>
+    <li>In the extracted folder, double-click <b>Start-Laptop</b>.</li>
+  </ol>
+  <p class="quiet">The download holds this farm's join code, so do not share it. If the laptop app ever asks,
+    the manager address is <b id="join-address"></b> and the join code is <b id="join-key"></b>.</p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+</body>
+</html>
