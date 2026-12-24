@@ -13,11 +13,12 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from farm.common import WINDOWS, find_blenders, newest, read_json, sha256_file  # noqa: E402
+from farm.common import WINDOWS, find_blenders, newest, read_json, sha256_file, write_json  # noqa: E402
 
 BLENDERS = find_blenders()
 
@@ -40,6 +41,8 @@ class WholeFarm(unittest.TestCase):
 
     def clean(self):
         for process in self.running:
+            if WINDOWS:     # an updated app runs as a child of the first one
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
             process.kill()
             process.wait()
         if os.environ.get("KEEP"):
@@ -48,17 +51,22 @@ class WholeFarm(unittest.TestCase):
             time.sleep(1)
             shutil.rmtree(self.folder, ignore_errors=True)
 
-    def launch(self, *command, name, **env):
+    def launch(self, *command, name, root=ROOT, cores=None, **env):
         out = open(self.folder / f"{name}.log", "ab")
-        process = subprocess.Popen([sys.executable, str(ROOT / "run.py"), *map(str, command)], stdout=out,
+        start = [sys.executable, str(root / "run.py")]
+        if WINDOWS and root != ROOT and command[0] == "laptop":     # the way people start it
+            start, command = ["cmd", "/c", str(root / "Start-Laptop.bat")], command[1:]
+        process = subprocess.Popen([*start, *map(str, command)], stdout=out,
                                    stderr=out, stdin=subprocess.DEVNULL, env={**os.environ, **env})
+        if cores:
+            os.sched_setaffinity(process.pid, cores)
         out.close()
         self.running.append(process)
         return process
 
-    def start_manager(self):
+    def start_manager(self, root=ROOT):
         self.manager = self.launch("manager", "--port", self.port, "--no-browser",
-                                   "--folder", self.folder / "manager", name="manager")
+                                   "--folder", self.folder / "manager", name="manager", root=root)
         self.wait(lambda: self.ask("GET", "/")[0] == 200, "the manager to start", 120)
         self.config = read_json(self.folder / "manager/config.json")
         link = http.client.HTTPConnection("127.0.0.1", self.port)
@@ -87,11 +95,18 @@ class WholeFarm(unittest.TestCase):
         temp.write_text(json.dumps(now))
         os.replace(temp, self.folder / f"{name}.json")
 
-    def laptop(self, name, idle=9999):
+    def laptop(self, name, idle=9999, measure=False, **more):
         self.owner(name, idle=idle)
+        if not measure:     # the speed test takes a while, so most tests skip it
+            write_json(self.folder / name / "speed.json", {f"CPU {newest(BLENDERS)}": 1.0})
         return self.launch("laptop", "--manager", f"127.0.0.1:{self.port}", "--key", self.config["key"],
                            "--name", name, "--home", self.folder / name, name=name,
-                           FARM_FAKE_IDLE=str(self.folder / f"{name}.json"))
+                           FARM_FAKE_IDLE=str(self.folder / f"{name}.json"), **more)
+
+    def post(self, path, data=b"{}"):
+        status, raw = self.ask("POST", path, data if isinstance(data, bytes) else json.dumps(data))
+        self.assertEqual(status, 200, raw)
+        return json.loads(raw)
 
     def wait(self, check, what, seconds=90):
         until = time.monotonic() + seconds
@@ -109,32 +124,34 @@ class WholeFarm(unittest.TestCase):
 
     def rendering(self, name):
         me = self.seen(name)
-        return me and me["task"] and me["task"]["phase"] == "Rendering" and me["task"]["frame"]
+        return me and me["task"] and me["task"]["phase"] == "Rendering" and me["task"]["frame"] or None
 
-    def add(self, samples, query=""):
+    def scene(self, samples, special="plain"):
         self.script = self.folder / "script-ran"
-        blend = self.folder / "film.blend"
+        blend = self.folder / f"{special}.blend"
         subprocess.run([BLENDERS[newest(BLENDERS)], "--background", "--python", str(ROOT / "tests/make_scene.py"),
-                        "--", str(blend), str(samples), str(self.script)], check=True, capture_output=True)
+                        "--", str(blend), str(samples), str(self.script), special], check=True, capture_output=True)
         self.script.unlink(missing_ok=True)
-        status, raw = self.ask("POST", f"/api/jobs?name=film.blend{query}", blend.read_bytes())
-        self.assertEqual(status, 200, raw)
-        return json.loads(raw)["id"]
+        return blend
+
+    def add(self, samples, query="", special="plain"):
+        return self.post(f"/api/jobs?name=film.blend{query}", self.scene(samples, special).read_bytes())["id"]
 
     def job(self, jid):
         return next(j for j in self.state()["jobs"] if j["id"] == jid)
 
-    def finished_well(self, jid, total):
+    def finished_well(self, jid, total, different=True):
         job = self.wait(lambda: (j := self.job(jid))["state"] in ("done", "failed", "broken") and j, "the job", 150)
         self.assertEqual((job["state"], job["done"], job["error"]), ("done", total, ""))
         status, video = self.ask("GET", f"/api/jobs/{jid}/video")
         self.assertEqual((status, video[4:8]), (200, b"ftyp"))
         frames = list((self.folder / f"manager/jobs/{jid}/frames").glob("*.png"))
         self.assertEqual(len(frames), total)
-        self.assertEqual(len({sha256_file(f) for f in frames}), total, "every frame shows something else")
+        if different:
+            self.assertEqual(len({sha256_file(f) for f in frames}), total, "every frame shows something else")
         if shutil.which("ffprobe"):
             count = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries",
-                                    "stream=nb_read_frames", "-of", "csv=p=0",
+                                    "stream=nb_read_frames", "-select_streams", "v", "-of", "csv=p=0",
                                     str(self.folder / f"manager/jobs/{jid}/video.mp4")],
                                    capture_output=True, text=True).stdout.strip()
             self.assertEqual(int(count.strip(",")), total)
@@ -214,6 +231,122 @@ class WholeFarm(unittest.TestCase):
         else:
             self.wait(lambda: subprocess.run(["pgrep", "-f", str(self.folder / "closing/projects")],
                                              capture_output=True).returncode, "Blender to close", 15)
+
+
+    @unittest.skipIf(WINDOWS, "giving a program fewer processor cores needs Linux")
+    @unittest.skipIf((os.cpu_count() or 1) < 4, "needs four processor cores")
+    def test_work_is_shared_by_measured_speed(self):
+        """One laptop gets three processor cores and the other one gets one."""
+        self.laptop("fast", measure=True, cores={0, 1, 2})
+        self.laptop("slow", measure=True, cores={3})
+        both = self.wait(lambda: (a := self.seen("fast")) and (b := self.seen("slow")) and a["speed"]
+                         and b["speed"] and (a["speed"], b["speed"]), "both speed tests", 90)
+        self.assertGreater(both[0] / both[1], 1.8)
+        job = self.finished_well(self.add(500), 24)
+        self.assertGreater(job["shares"]["fast"], 1.6 * job["shares"]["slow"])
+        print(f"\nmeasured speed {both[0]:.1f} to {both[1]:.1f}; frames by laptop: {job['shares']}")
+
+    def test_preview_sound_and_urgent(self):
+        """A preview, then the full render with two sounds, overtaking another job."""
+        self.laptop("steady")
+        first = self.add(150, "&end=24")
+        self.wait(lambda: self.rendering("steady"), "the first job")
+        jid = self.add(300, "&preview=1", special="sound")
+        with open(self.folder / "manager" / "voice.wav", "wb") as f:
+            import wave
+            with wave.open(f, "wb") as w:
+                w.setnchannels(1), w.setsampwidth(2), w.setframerate(8000)
+                w.writeframes(bytes(range(256)) * 32 * 5)       # 2.56 seconds
+        voice = (self.folder / "manager/voice.wav").read_bytes()
+        self.post(f"/api/jobs/{jid}/sound?name=my%20voice.wav", voice)
+        job = self.wait(lambda: (j := self.job(jid))["state"] == "previewed" and j, "the preview")
+        self.assertLess(self.job(first)["done"], 24)            # the preview went first
+        self.assertEqual((len(job["previews"]), job["video"]), (8, False))
+        self.assertTrue(job["full"])
+        status, picture = self.ask("GET", f"/api/jobs/{jid}/frame/1")
+        self.assertEqual((status, int.from_bytes(picture[16:20], "big")), (200, 320))
+        self.post(f"/api/jobs/{jid}/urgent", {"urgent": True})
+        self.post(f"/api/jobs/{jid}/approve")
+        job = self.finished_well(jid, 24)
+        self.assertLess(self.job(first)["done"], 24)            # so did the urgent job
+        self.assertTrue(job["info"]["has_sound"])
+        self.assertIn("2 seconds longer", job["sound_note"])
+        if shutil.which("ffprobe"):
+            def codecs():
+                return subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+                                       str(self.folder / f"manager/jobs/{jid}/video.mp4")],
+                                      capture_output=True, text=True).stdout.split()
+            self.assertEqual(codecs(), ["h264", "aac"])
+
+    def test_hot_laptop_pauses_and_carries_on(self):
+        self.laptop("warm")
+        jid = self.add(200 if WINDOWS else 2500, "&start=1&end=3")
+        self.wait(lambda: self.rendering("warm"), "warm to render")
+        self.owner("warm", idle=9999, card_heat=95)
+        self.wait(lambda: self.seen("warm")["cooling"], "the pause", 40)
+        done = self.job(jid)["done"]
+        time.sleep(4)
+        self.assertEqual(self.job(jid)["done"], done)
+        self.owner("warm", idle=9999, card_heat=60)
+        job = self.finished_well(jid, 3)
+        self.assertEqual(job["problem"], "")
+        self.assertNotIn("handed back", (self.folder / "warm.log").read_text())
+
+    def test_black_frames_are_checked(self):
+        """The scene fades in from black, so its first frames are black on purpose."""
+        self.laptop("a")
+        self.laptop("b")
+        job = self.finished_well(self.add(20, special="fade"), 24, different=False)
+        self.assertIn(1, job["black"])
+        self.assertEqual(job["fixed"], {})
+
+    def test_button_inside_blender(self):
+        """Installs the add-on in Blender, as a person would, and presses its button."""
+        status, raw = self.ask("GET", "/api/blender-addon.zip")
+        self.assertEqual(status, 200)
+        addon = self.folder / "addon.zip"
+        addon.write_bytes(raw)
+        blend = self.scene(20, "texture")
+        user = self.folder / "blender-user"
+        done = subprocess.run([BLENDERS[newest(BLENDERS)], "--background", str(blend), "--python",
+                               str(ROOT / "tests/press_button.py"), "--", str(addon)], capture_output=True, text=True,
+                              errors="replace", timeout=120, env={
+                                  **os.environ, "BLENDER_USER_RESOURCES": str(user), "BLENDER_USER_SCRIPTS": str(user / "scripts"),
+                                  "BLENDER_USER_CONFIG": str(user / "config")})
+        self.assertIn("SENT Sent. Follow it", done.stdout, done.stdout[-1500:] + done.stderr[-1500:])
+        job = self.wait(lambda: (j := self.state()["jobs"][0])["state"] != "checking" and j, "the check")
+        # Held would mean that the texture did not travel along.
+        self.assertEqual((job["state"], job["name"], job["urgent"], job["stage"], job["warnings"]),
+                         ("queued", "texture", True, "preview", []))
+
+    def test_laptop_updates_itself(self):
+        """The manager gets new code. The laptop takes it between two frames."""
+        self.manager.kill()
+        self.manager.wait()
+        code = self.folder / "manager-code"
+        shutil.copytree(ROOT, code, ignore=shutil.ignore_patterns(".git", "__pycache__", "tests"))
+        self.start_manager(code)
+        _, raw = self.ask("GET", "/api/laptop-app.zip")
+        (self.folder / "app.zip").write_bytes(raw)
+        with zipfile.ZipFile(self.folder / "app.zip") as z:
+            z.extractall(self.folder / "unpacked")
+        app = self.folder / "unpacked/laptop-render-farm"
+        self.laptop("self", root=app)
+        jid = self.add(100 if WINDOWS else 300, "&start=1&end=12")
+        self.wait(lambda: self.job(jid)["done"] >= 1, "a frame")
+
+        self.manager.kill()
+        self.manager.wait()
+        worker = code / "farm/worker.py"
+        worker.write_text(worker.read_text("utf-8").replace('log("Ready. Leave', 'log("NEW CODE. Leave'), "utf-8")
+        self.start_manager(code)
+        self.wait(lambda: "NEW CODE" in (self.folder / "self.log").read_text(), "the update", 60)
+        self.assertEqual((app / "farm/worker.py").read_bytes(), worker.read_bytes())
+        self.finished_well(jid, 12)
+        log = (self.folder / "self.log").read_text()
+        self.assertEqual(log.count("was updated"), 1)
+        self.assertNotIn("handed back", log)        # never in the middle of a frame
+        self.assertFalse(read_json(app / "update/state.json")["trial"])
 
 
 if __name__ == "__main__":

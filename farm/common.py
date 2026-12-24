@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-PROTOCOL = 1            # raise this when manager and laptop app stop being compatible
+PROTOCOL = 2            # raise this when manager and laptop app stop being compatible
 DEFAULT_PORT = 8470     # TCP for the web page and laptops, UDP for finding the manager
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"

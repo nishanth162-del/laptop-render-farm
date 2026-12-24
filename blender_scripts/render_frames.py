@@ -5,6 +5,7 @@ It talks to the laptop app over a connection inside the same computer."""
 import json
 import os
 import queue
+import re
 import socket
 import sys
 import threading
@@ -19,6 +20,38 @@ port, token, blend, options = sys.argv[sys.argv.index("--") + 1:]
 options = json.loads(options)
 link = socket.create_connection(("127.0.0.1", int(port)))
 orders = queue.Queue()
+
+
+memory = [0]
+
+
+def stats(*args):
+    """Blender 5 reports the memory of the render here."""
+    for number, unit in re.findall(r"Mem: ([\d.]+)\s?([KMG])", str(args[0]) if args else ""):
+        memory[0] = max(memory[0], float(number) * {"K": 1 / 1024, "M": 1, "G": 1024}[unit])
+
+
+def look(path):
+    """A tiny summary of the picture: brightest value, then the brightness of 8 by 5 areas."""
+    try:
+        import numpy as np
+        picture = bpy.data.images.load(path, check_existing=False)
+        try:
+            width, height = picture.size
+            data = np.empty(width * height * 4, np.float32)
+            picture.pixels.foreach_get(data)
+        finally:
+            bpy.data.images.remove(picture)
+        data = data.reshape(height, width, 4)[::-1]
+        # See-through parts count as grey, so an empty background is not taken for black.
+        light = data[..., :3].mean(axis=2) * data[..., 3] + 0.5 * (1 - data[..., 3])
+        rows, columns = (np.linspace(0, n, k + 1).astype(int) for n, k in ((height, 5), (width, 8)))
+        areas = [light[rows[r]:max(rows[r + 1], rows[r] + 1), columns[c]:max(columns[c + 1], columns[c] + 1)].mean()
+                 for r in range(5) for c in range(8)]
+        return "".join(f"{min(255, max(0, round(float(x) * 255))):02x}" for x in [light.max(), *areas])
+    except Exception as problem:
+        print("No summary of this picture:", problem)
+        return None
 
 
 def send(**message):
@@ -80,6 +113,8 @@ try:
     bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False,
                              use_scripts=bool(options.get("allow_scripts")))
     kind, names = prepare()
+    if bpy.context.scene.render.engine == "CYCLES":
+        bpy.app.handlers.render_stats.append(stats)
     send(ready=True, kind=kind, names=names)
 except Exception as problem:
     send(error=f"Could not open the project: {str(problem).strip()}")
@@ -89,7 +124,8 @@ while True:
     order = orders.get()
     began = time.time()
     try:
+        memory[0] = 0
         render(order["frame"], order["out"])
-        send(done=order["frame"], seconds=time.time() - began)
+        send(done=order["frame"], seconds=time.time() - began, look=look(order["out"]), memory=memory[0])
     except Exception as problem:
         send(failed=order["frame"], error=str(problem).strip())

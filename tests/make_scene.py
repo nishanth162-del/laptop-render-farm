@@ -1,9 +1,11 @@
 """Runs inside Blender: saves a small moving scene to render in the tests."""
+import os
 import sys
+import wave
 
 import bpy
 
-out, samples, script = sys.argv[sys.argv.index("--") + 1:]
+out, samples, script, special = sys.argv[sys.argv.index("--") + 1:]
 bpy.ops.wm.read_factory_settings(use_empty=False)
 scene = bpy.context.scene
 scene.render.engine = "CYCLES"
@@ -22,4 +24,27 @@ cube.keyframe_insert("location", frame=24)
 text = bpy.data.texts.new("startup.py")     # must not run unless it was allowed
 text.write(f"open({script!r}, 'w').write('ran')")
 text.use_module = True
+folder = os.path.dirname(out)
+if special == "sound":
+    with wave.open(os.path.join(folder, "music.wav"), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(8000)
+        w.writeframes(bytes(range(256)) * 32)
+    editor = scene.sequence_editor_create()
+    strips = editor.strips if hasattr(editor, "strips") else editor.sequences
+    strips.new_sound("music", os.path.join(folder, "music.wav"), 1, 1)
+    bpy.ops.file.pack_all()
+if special == "fade":
+    scene.view_settings.exposure = -30
+    scene.keyframe_insert("view_settings.exposure", frame=4)
+    scene.view_settings.exposure = 0
+    scene.keyframe_insert("view_settings.exposure", frame=12)
+if special == "texture":        # a picture next to the .blend, not inside it
+    picture = bpy.data.images.new("stripes", 8, 8)
+    picture.filepath_raw, picture.file_format = os.path.join(folder, "stripes.png"), "PNG"
+    picture.save()
+    bpy.data.images.remove(picture)
+    material = cube.data.materials[0]
+    material.use_nodes = True
+    node = material.node_tree.nodes.new("ShaderNodeTexImage")
+    node.image = bpy.data.images.load(os.path.join(folder, "stripes.png"))
 bpy.ops.wm.save_as_mainfile(filepath=out)

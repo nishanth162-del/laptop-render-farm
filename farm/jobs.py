@@ -2,36 +2,55 @@
 
 A frame is lent to a laptop, never given away. If the laptop is taken back by its
 owner, goes to sleep, or fails, the frame simply becomes free for the next one."""
+import re
 import shutil
 import threading
 import time
 from pathlib import Path
 
-from .common import log, read_json, remove_tree, write_json
+from . import looks
+from .common import log, read_json, remove_tree, replace, write_json
 
 AWAY_AFTER = 25         # seconds without a word before a laptop counts as gone
 GIVE_UP_FRAME = 3       # failures, on any laptops, before a frame is marked failed
 GIVE_UP_LAPTOP = 3      # failures in a row before a laptop is kept off a job
-SETTINGS = {"mode": "idle", "idle_minutes": 5, "battery": False, "cpu_only": False}
+PREVIEW_FRAMES = 8
+SETTINGS = {"mode": "idle", "idle_minutes": 5, "battery": False, "cpu_only": False, "hot": 87}
+NO_MEMORY = re.compile(r"out of (?:gpu |video |graphics |vram|memory)|out_of_memory|insufficient memory"
+                       r"|failed to allocate|memory allocation|not enough memory", re.I)
+
+NEW_JOB = {"kind": "blender", "state": "checking", "frames": {}, "warnings": [], "error": "",
+           "problem": "", "streak": {}, "info": {}, "video": False, "urgent": False,
+           "round": 0, "stage": "full", "range": None, "too_small": {}, "wrong": {},
+           "need": 0, "measured": False, "hints": {}, "sound": None, "sound_note": ""}
+
+
+def fresh(values):
+    return {k: v.copy() if isinstance(v, (dict, list)) else v for k, v in values.items()}
 
 
 class Farm:
-    def __init__(self, folder):
+    def __init__(self, folder, alert=lambda *args: None):
         self.folder = Path(folder)
+        self.alert = alert      # called with (kind, subject, title, text)
         self.lock = threading.RLock()
         saved = read_json(self.folder / "state.json", {})
         self.next_id = saved.get("next_id", 1)
-        self.jobs = {j["id"]: j for j in saved.get("jobs", [])}
+        self.jobs = {j["id"]: {**fresh(NEW_JOB), **j} for j in saved.get("jobs", [])}
         self.laptops = saved.get("laptops", {})
-        self.live = {}      # laptop id -> latest news from it
-        self.loans = {}     # (job id, frame, laptop id) -> time it was lent
+        for laptop in self.laptops.values():
+            laptop["settings"] = {**SETTINGS, **laptop["settings"]}
+        self.live = {}          # laptop id -> latest news from it
+        self.loans = {}         # (job id, frame, laptop id) -> time it was lent
+        self.stuck_since = {}
         self.changed = False
         for job in self.jobs.values():
             for n, f in job["frames"].items():      # trust the pictures, not the list
-                there = self.picture(job, n).exists()
+                there = self.picture(job, n).exists() and not f.get("second")
                 if there != (f["state"] == "done"):
                     f["state"] = "done" if there else "todo"
-            if job["state"] == "done" and any(f["state"] == "todo" for f in job["frames"].values()):
+            if job["state"] in ("done", "previewed") and any(
+                    f["state"] == "todo" for f in job["frames"].values()):
                 job["state"] = "queued"
             if job["frames"]:
                 self.settle(job)
@@ -49,18 +68,23 @@ class Farm:
     def dir(self, job):
         return self.folder / "jobs" / str(job["id"])
 
+    def pictures(self, job):
+        return self.dir(job) / ("preview" if job["stage"] == "preview" else "frames")
+
     def picture(self, job, frame):
-        return self.dir(job) / "frames" / f"frame_{int(frame):06d}.png"
+        return self.pictures(job) / f"frame_{int(frame):06d}.png"
 
     def video(self, job):
         return self.dir(job) / "video.mp4"
 
-    def add(self, name, blend, size, sha, blender, wishes):
+    def name(self, lid):
+        return self.laptops.get(lid, {}).get("name", "Removed laptop")
+
+    def add(self, name, blend, size, sha, blender, wishes, urgent=False, kind="blender"):
         with self.lock:
-            job = {"id": self.next_id, "name": name, "blend": blend, "size": size, "sha": sha,
-                   "blender": blender, "wishes": wishes, "state": "checking", "created": time.time(),
-                   "frames": {}, "warnings": [], "error": "", "problem": "", "streak": {},
-                   "info": {}, "video": False}
+            job = {**fresh(NEW_JOB), "id": self.next_id, "name": name, "blend": blend, "size": size,
+                   "sha": sha, "blender": blender, "wishes": wishes, "created": time.time(),
+                   "urgent": urgent, "kind": kind}
             self.next_id += 1
             self.jobs[job["id"]] = job
             self.changed = True
@@ -74,22 +98,66 @@ class Farm:
             end = wishes.get("end", info.get("end", 1))
             job["warnings"] = info.pop("warnings", [])
             job["error"] = info.pop("error", "")
+            job["need"] = info.pop("memory", 0)
             job["info"] = info
             if not job["error"] and end < start:
                 job["error"] = f"The last frame ({end}) comes before the first ({start})."
             if job["error"]:
                 job["state"] = "broken"
             else:
-                job["frames"] = {str(n): {"state": "todo", "fails": 0, "bad": []}
-                                 for n in range(start, end + 1, info.get("step", 1))}
+                job["range"] = [start, end, info.get("step", 1)]
+                self.plan(job, "preview" if wishes.get("preview") else "full")
                 job["state"] = "held" if job["warnings"] else "queued"
             self.changed = True
+
+    def plan(self, job, stage):
+        """Set out the frames of the quick preview, or of the whole render."""
+        start, end, step = job["range"]
+        frames = list(range(start, end + 1, step))
+        if stage == "preview" and len(frames) > PREVIEW_FRAMES:
+            last = len(frames) - 1
+            frames = [frames[round(i * last / (PREVIEW_FRAMES - 1))] for i in range(PREVIEW_FRAMES)]
+        job["stage"] = stage
+        job["round"] += 1       # pictures of the previous round no longer count
+        job["frames"] = {str(n): {"state": "todo", "fails": 0, "bad": []} for n in frames}
+        self.forget_loans(job)
+        self.pictures(job).mkdir(parents=True, exist_ok=True)
+
+    def approve(self, job):
+        """The preview looks right: render everything."""
+        with self.lock:
+            scale = self.preview_scale(job)
+            job["hints"] = {lid: p * scale for lid in self.laptops if (p := self.pace(job, lid))}
+            self.plan(job, "full")
+            job.update(state="queued", streak={}, problem="")
+            self.changed = True
+
+    def preview_scale(self, job):
+        """How much more work a full frame is than a preview frame, roughly."""
+        info, small = job["info"], self.preview_options(job)
+        size = (job["wishes"].get("percent") or info.get("percent", 100)) / small["percent"]
+        samples = (job["wishes"].get("samples") or info.get("samples") or 1) / (
+            small.get("samples") or info.get("samples") or 1)
+        return size * size * max(1, samples)
+
+    def preview_options(self, job):
+        """About 480 pixels wide, and few samples."""
+        info, wishes = job["info"], job["wishes"]
+        full = wishes.get("percent") or info.get("percent", 100)
+        longest = max(info.get("width", 1920), info.get("height", 1080))
+        samples = wishes.get("samples") or info.get("samples")
+        few = 32 if info.get("engine") == "CYCLES" else 16
+        return {"percent": max(1, min(full, round(48000 / longest))),
+                **({"samples": min(samples, few)} if samples else {})}
+
+    def forget_loans(self, job):
+        for loan in [x for x in self.loans if x[0] == job["id"]]:
+            del self.loans[loan]
 
     def delete(self, job):
         with self.lock:
             self.jobs.pop(job["id"], None)
-            for loan in [x for x in self.loans if x[0] == job["id"]]:
-                del self.loans[loan]
+            self.forget_loans(job)
             self.changed = True
         remove_tree(self.dir(job))
 
@@ -98,8 +166,7 @@ class Farm:
             for f in job["frames"].values():
                 if f["state"] != "done":
                     f.update(state="todo", fails=0, bad=[])
-            job.update(streak={}, problem="", error="")
-            job["state"] = "queued"
+            job.update(streak={}, problem="", error="", too_small={}, wrong={}, state="queued")
             self.changed = True
 
     # ----------------------------------------------------------------- laptops
@@ -110,25 +177,35 @@ class Farm:
         with self.lock:
             lid = news["id"]
             laptop = self.laptops.setdefault(lid, {"settings": dict(SETTINGS), "frames": 0, "seconds": 0})
-            for key in ("name", "system", "blenders", "card"):
-                if laptop.get(key) != news[key]:
-                    laptop[key] = news[key]
+            for key, usual in (("name", "?"), ("system", ""), ("blenders", []), ("card", None),
+                               ("speed", None), ("card_memory", None), ("memory", None), ("unreal", [])):
+                value = news.get(key, usual)
+                if laptop.get(key, "none yet") != value:
+                    laptop[key] = value
                     self.changed = True
-            self.live[lid] = {"at": now, "usable": news["usable"], "why": news["why"],
-                              "task": news["task"], "phase": news["phase"]}
+            before = self.live.get(lid, {})
+            self.live[lid] = {"at": now, "usable": news["usable"], "why": news["why"], "task": news["task"],
+                              "phase": news["phase"], "heat": news.get("heat") or {},
+                              "cooling": bool(news.get("cooling")), "note": news.get("note", "")}
+            if self.live[lid]["cooling"] and not before.get("cooling"):
+                self.alert("problem", f"hot {lid}", f"{laptop['name']} is too hot",
+                           "It paused and carries on once it has cooled down.")
             drop = False
             if news["task"]:
-                jid, frame = news["task"]
-                job = self.jobs.get(jid)
-                f = job["frames"].get(str(frame)) if job else None
-                if not f or f["state"] != "todo" or job["state"] not in ("queued", "paused"):
+                task = news["task"]
+                job = self.jobs.get(task["job"])
+                wanted = [n for n in task["frames"] if job and job["round"] == task["round"]
+                          and job["frames"].get(str(n), {}).get("state") == "todo"]
+                if not wanted or job["state"] not in ("queued", "paused"):
                     drop = True
                 else:       # also covers a manager that was restarted meanwhile
-                    self.loans.setdefault((jid, frame, lid), now)
-            active = [j["id"] for j in self.jobs.values() if j["state"] in ("queued", "paused", "held")]
+                    for n in wanted:
+                        self.loans.setdefault((job["id"], n, lid), now)
+            active = [j["id"] for j in self.jobs.values()
+                      if j["state"] in ("queued", "paused", "held", "previewed")]
             work = any(j["state"] == "queued" and self.fits(j, lid) for j in self.jobs.values())
-            return {"settings": laptop["settings"], "work": work, "drop": drop, "jobs":
-                    [str(x) for x in active]}
+            return {"settings": laptop["settings"], "work": work, "drop": drop,
+                    "jobs": [str(x) for x in active]}
 
     def gone(self, lid):
         with self.lock:
@@ -136,48 +213,170 @@ class Farm:
             for loan in [x for x in self.loans if x[2] == lid]:
                 del self.loans[loan]
 
-    def fits(self, job, lid):
-        """May this laptop work on this job at all?"""
-        laptop = self.laptops.get(lid)
-        return bool(laptop) and job["blender"] in laptop["blenders"] \
-            and job["streak"].get(lid, 0) < GIVE_UP_LAPTOP
+    def on_card(self, lid):
+        laptop = self.laptops[lid]
+        return laptop["card"]["kind"] != "CPU" and not laptop["settings"]["cpu_only"]
 
-    # --------------------------------------------------------- lending frames
+    def room(self, lid):
+        """Memory a scene may use on this laptop, in MB. None if unknown."""
+        laptop = self.laptops[lid]
+        if self.on_card(lid):
+            size = laptop.get("card_memory")
+            return size and max(size - 700, size * 0.6)     # Windows and Blender need some too
+        size = laptop.get("memory")
+        return size and size * 0.7
+
+    def cannot(self, job, lid):
+        """Why this laptop cannot work on this job. Empty if it can."""
+        laptop = self.laptops.get(lid)
+        if not laptop:
+            return "removed"
+        if job["kind"] == "unreal":
+            if job["info"].get("unreal") not in laptop.get("unreal", []):
+                return f"no Unreal {job['info'].get('unreal')}"
+        elif job["blender"] not in laptop["blenders"]:
+            return f"no Blender {job['blender']}"
+        if job["streak"].get(lid, 0) >= GIVE_UP_LAPTOP:
+            return "failed several times"
+        what = "graphics card" if self.on_card(lid) else "memory"
+        if lid in job["too_small"]:
+            return f"{what} too small"
+        room = self.room(lid)
+        if job["measured"] and room and job["need"] > room:
+            return f"{what} too small, this scene needs {job['need'] / 1000:.1f} GB"
+        # A laptop that ran out shows that the same or less is not enough elsewhere either.
+        if room and self.on_card(lid) and any(room <= (self.room(x) or 0) for x in job["too_small"]
+                                              if x in self.laptops and self.on_card(x)):
+            return "graphics card too small"
+        return ""
+
+    def fits(self, job, lid):
+        return not self.cannot(job, lid)
+
+    # ------------------------------------------------------------------- speed
 
     def pace(self, job, lid):
-        """Seconds this laptop needs for a frame of this job, from its last few."""
+        """Seconds this laptop really needed for a frame of this job, from its last few."""
         times = [f["seconds"] for f in job["frames"].values()
                  if f["state"] == "done" and f.get("by") == lid and "seconds" in f]
         return sum(times[-5:]) / len(times[-5:]) if times else None
 
+    def expect(self, job, lid):
+        """Seconds it will probably need. Before its first frame this comes from the speed
+        test: a laptop twice as fast as another needs about half the time."""
+        known = self.pace(job, lid) or job["hints"].get(lid)
+        if known:
+            return known
+        mine = self.laptops[lid].get("speed")
+        if not mine:
+            return None
+        work = sorted(p * self.laptops[x]["speed"] for x in self.laptops
+                      if self.laptops[x].get("speed") and (p := self.pace(job, x) or job["hints"].get(x)))
+        return work[len(work) // 2] / mine if work else None
+
+    def crew(self, job, without=None):
+        """Laptops at work on this job or free for it: [(expected pace, seconds until free)]."""
+        now, crew = time.time(), []
+        for lid, news in self.live.items():
+            if lid == without or not news["usable"] or news["cooling"] or not self.fits(job, lid):
+                continue
+            holding = [x for x in self.loans if x[2] == lid]
+            if any(x[0] != job["id"] for x in holding):
+                continue        # busy with something else
+            pace = self.expect(job, lid)
+            if pace:
+                spent = now - min((self.loans[x] for x in holding), default=now)
+                crew.append((pace, max(pace * len(holding) - spent, pace * 0.1) if holding else 0))
+        return crew
+
+    def finish(self, job, crew):
+        """Seconds until this crew has done every frame that nobody has yet."""
+        if not crew:
+            return None
+        lent = {x[1] for x in self.loans if x[0] == job["id"]}
+        left = sum(f["state"] == "todo" and int(n) not in lent for n, f in job["frames"].items())
+        low, high = 0, max(busy for _, busy in crew) + min(p for p, _ in crew) * (left + 1)
+        for _ in range(50):
+            middle = (low + high) / 2
+            if sum(max(0, int((middle - busy) / pace + 1e-6)) for pace, busy in crew) >= left:
+                high = middle
+            else:
+                low = middle
+        return max([high if left else 0] + [busy for _, busy in crew])
+
+    def helps(self, job, lid):
+        """Near the end a slow laptop can only hold things up. False if the others would
+        finish everything sooner than this one finishes a single frame."""
+        mine = self.expect(job, lid)
+        others = self.finish(job, self.crew(job, without=lid)) if mine else None
+        return others is None or mine <= others
+
+    # --------------------------------------------------------- lending frames
+
+    def in_order(self):
+        """Quick previews first, then urgent jobs, then first come, first served."""
+        return sorted(self.jobs.values(), key=lambda j: (
+            j["stage"] != "preview", not j["urgent"], j["id"]))
+
+    def should_wait(self, job, lid):
+        """A scene that looks too heavy for this laptop is first tried on a bigger one."""
+        if job["measured"] or not job["need"]:
+            return False
+        room = self.room(lid)
+        return bool(room) and job["need"] > room and any(
+            (self.room(x) or 0) > room and news["usable"] and self.fits(job, x)
+            for x, news in self.live.items() if x != lid)
+
     def take(self, lid):
-        """The best frame for this laptop now, or None."""
+        """The best work for this laptop now, or None."""
         now = time.time()
         with self.lock:
             if lid not in self.live:
                 return None
-            for job in sorted(self.jobs.values(), key=lambda j: j["id"]):
-                if job["state"] != "queued" or not self.fits(job, lid):
+            for job in self.in_order():
+                if job["state"] != "queued" or not self.fits(job, lid) or self.should_wait(job, lid):
                     continue
                 lent = {}
                 for (jid, frame, who), since in self.loans.items():
                     if jid == job["id"]:
                         lent.setdefault(str(frame), []).append((who, since))
-                for n, f in job["frames"].items():
-                    if f["state"] == "todo" and n not in lent and lid not in f["bad"]:
-                        return self.lend(job, int(n), lid, now)
+                free = [n for n, f in job["frames"].items()
+                        if f["state"] == "todo" and n not in lent and lid not in f["bad"]
+                        and not self.better_elsewhere(job, f, lid)]
+                if free and self.helps(job, lid):
+                    return self.lend(job, self.batch(job, free, lid), lid, now)
                 late = self.late(job, lid, lent, now)
                 if late is not None:
-                    return self.lend(job, late, lid, now)
+                    return self.lend(job, [late], lid, now)
         return None
+
+    def batch(self, job, free, lid):
+        """Blender takes one frame at a time. Unreal starts slowly, so it gets a run of
+        about ten minutes of neighbouring frames."""
+        if job["kind"] != "unreal":
+            return [int(free[0])]
+        size = min(300, max(10, round(600 / (self.expect(job, lid) or 12))))
+        run = [int(free[0])]
+        for n in free[1:size]:
+            if int(n) != run[-1] + job["range"][2]:
+                break
+            run.append(int(n))
+        return run
+
+    def better_elsewhere(self, job, f, lid):
+        """A frame that looked wrong is checked by a different laptop if there is one."""
+        return bool(f.get("second")) and f["second"]["by"] == lid and any(
+            x != lid and news["usable"] and self.fits(job, x) and x not in f["bad"]
+            for x, news in self.live.items())
 
     def late(self, job, lid, lent, now):
         """Every frame is out. If this laptop would finish one well before the laptop
         that has it, let it try too. The first finished picture counts."""
-        mine = self.pace(job, lid)
+        if job["kind"] == "unreal":
+            return None
+        mine = self.expect(job, lid)
         done = [f["seconds"] for f in job["frames"].values() if f["state"] == "done" and "seconds" in f]
         usual = sum(done) / len(done) if done else None
-        fast = self.laptops[lid]["card"]["kind"] != "CPU" and not self.laptops[lid]["settings"]["cpu_only"]
         best, longest = None, 0
         for n, holders in lent.items():
             f = job["frames"][n]
@@ -185,84 +384,177 @@ class Farm:
                 continue
             who, since = holders[0]
             spent = now - since
-            theirs = self.pace(job, who)
+            theirs = self.expect(job, who) if who in self.laptops else None
             if theirs:
                 left = max(theirs - spent, spent - theirs)      # overdue counts as late
             elif usual:
                 left = spent if spent > usual * 1.5 else 0
-            else:       # nothing to compare yet: a graphics card beats a processor
-                slow = self.laptops.get(who, {}).get("card", {}).get("kind") == "CPU"
-                left = spent if fast and slow and spent > 20 else 0
+            else:       # nothing to compare yet: go by the speed test, or by having a card
+                slow = who in self.laptops and (
+                    self.on_card(lid) and not self.on_card(who)
+                    or (self.laptops[lid].get("speed") or 0) > 2 * (self.laptops[who].get("speed") or 1e9))
+                left = spent if slow and spent > 20 else 0
             need = mine or usual or 0
             if left > max(need * 1.5, 2) and left > longest:
                 best, longest = int(n), left
         return best
 
-    def lend(self, job, frame, lid, now):
-        self.loans[(job["id"], frame, lid)] = now
-        return {"frame": frame, "job": {
-            "id": job["id"], "name": job["name"], "blend": job["blend"], "sha": job["sha"],
-            "size": job["size"], "blender": job["blender"],
-            "options": {k: v for k, v in job["wishes"].items()
-                        if k in ("percent", "samples", "allow_scripts")}}}
+    def lend(self, job, frames, lid, now):
+        for n in frames:
+            self.loans[(job["id"], n, lid)] = now
+        options = {k: v for k, v in job["wishes"].items()
+                   if k in ("percent", "samples", "allow_scripts", "map", "sequence", "width", "height")}
+        if job["stage"] == "preview":
+            options.update(self.preview_options(job))
+        return {"frames": frames, "round": job["round"], "job": {
+            **{k: job[k] for k in ("id", "name", "kind", "blend", "sha", "size", "blender")},
+            "unreal": job["info"].get("unreal"), "options": options}}
 
     # -------------------------------------------------------- frames coming back
 
-    def finished(self, job, frame, lid, seconds):
-        """A picture arrived and is stored. Returns False if someone was faster."""
+    def arrived(self, job, frame, lid, report, path):
+        """A finished picture. Stores it, unless somebody was faster or it looks wrong."""
         with self.lock:
             self.loans.pop((job["id"], frame, lid), None)
-            f = job["frames"][str(frame)]
-            if f["state"] == "done":
+            f = job["frames"].get(str(frame))
+            if report["round"] != job["round"] or not f or f["state"] == "done":
                 return False
-            f.update(state="done", by=lid, seconds=seconds)
+            replace(path, self.picture(job, frame))
+            now = {"by": lid, "seconds": report["seconds"], "look": report.get("look")}
             job["streak"][lid] = 0
             job["problem"] = ""
+            if report.get("memory"):
+                job["need"] = max(job["need"] if job["measured"] else 0, report["memory"])
+                job["measured"] = True
             laptop = self.laptops.get(lid)
             if laptop:
                 laptop["frames"] += 1
-                laptop["seconds"] += seconds
+                laptop["seconds"] += report["seconds"]
+            f.update(now, state="done")
+            if job["stage"] == "full" and now["look"]:
+                self.judge(job, frame)
             self.settle(job)
             self.changed = True
             return True
 
-    def returned(self, jid, frame, lid, error):
+    def judge(self, job, frame):
+        """Send frames that look broken to be rendered once more, and settle second tries."""
+        step = job["range"][2]
+        f, frames = job["frames"][str(frame)], job["frames"]
+        if f.get("second"):
+            self.compare(job, frame)
+        elif looks.black(f["look"]):
+            if any(frames.get(str(n), {}).get("black") for n in (frame - step, frame + step)):
+                f["black"] = True       # part of a fade that was already checked
+            else:
+                self.again(job, frame, "black")
+        for n in (frame - step, frame, frame + step):
+            f, a, b = (frames.get(str(x), {}) for x in (n, n - step, n + step))
+            if (all(x.get("state") == "done" and x.get("look") for x in (f, a, b))
+                    and not f.get("checked") and looks.odd_one_out(a["look"], f["look"], b["look"])):
+                self.again(job, n, "unlike the frames around it")
+
+    def again(self, job, frame, why):
+        f = job["frames"][str(frame)]
+        f["second"] = {"by": f["by"], "look": f["look"], "seconds": f["seconds"], "why": why}
+        f["state"] = "todo"
+        f["checked"] = True
+        replace(self.picture(job, frame), self.first_try(job, frame))
+        log(f"{job['name']}: frame {frame} is {why}. Rendering it once more to be sure.")
+
+    def first_try(self, job, frame):
+        return self.pictures(job) / f"frame_{int(frame):06d}.first"
+
+    def compare(self, job, frame):
+        """Two laptops rendered this frame. Keep the picture that is right."""
+        f = job["frames"][str(frame)]
+        first = f.pop("second")
+        f["checked"] = True
+        step = job["range"][2]
+        same = looks.distance(first["look"], f["look"]) < 0.04
+        around = [x["look"] for n in (frame - step, frame + step)
+                  if (x := job["frames"].get(str(n), {})).get("state") == "done" and x.get("look")]
+        if same:
+            if looks.black(f["look"]):
+                f["black"] = True
+        else:
+            keep_first = around and first["why"] != "black" and (
+                sum(looks.distance(first["look"], x) for x in around)
+                < sum(looks.distance(f["look"], x) for x in around))
+            wrong = f["by"] if keep_first else first["by"]
+            f["fixed"] = f"{first['why']} on {self.name(wrong)}"
+            job["wrong"][wrong] = job["wrong"].get(wrong, 0) + 1
+            if job["wrong"][wrong] >= GIVE_UP_LAPTOP:
+                job["streak"][wrong] = GIVE_UP_LAPTOP
+            if keep_first:
+                replace(self.first_try(job, frame), self.picture(job, frame))
+                f.update({k: first[k] for k in ("by", "look", "seconds")})
+        self.first_try(job, frame).unlink(missing_ok=True)
+
+    def returned(self, jid, frames, lid, error):
         with self.lock:
-            self.loans.pop((jid, frame, lid), None)
+            for frame in frames:
+                self.loans.pop((jid, frame, lid), None)
             job = self.jobs.get(jid)
-            f = job["frames"].get(str(frame)) if job else None
+            f = job["frames"].get(str(frames[0])) if job and frames else None
             if not error or not f or f["state"] != "todo":
+                return
+            name = self.name(lid)
+            self.changed = True
+            if NO_MEMORY.search(error) and lid in self.laptops:
+                job["too_small"][lid] = True
+                log(f"{job['name']}: too big for {name}. Other laptops carry on.")
                 return
             f["fails"] += 1
             f["bad"].append(lid)
             f["error"] = error
             job["streak"][lid] = job["streak"].get(lid, 0) + 1
-            name = self.laptops.get(lid, {}).get("name", "A laptop")
-            log(f"{job['name']}: frame {frame} failed on {name}")
-            job["problem"] = f"{name}, frame {frame}: {error}"
+            log(f"{job['name']}: frame {frames[0]} failed on {name}")
+            job["problem"] = f"{name}, frame {frames[0]}: {error}"
             if f["fails"] >= GIVE_UP_FRAME:
                 f["state"] = "failed"
             self.settle(job)
-            self.changed = True
 
     def settle(self, job):
         states = {f["state"] for f in job["frames"].values()}
-        if "todo" not in states and job["state"] in ("queued", "paused"):
-            job["state"] = "failed" if "failed" in states else "joining"
+        if "todo" in states or job["state"] not in ("queued", "paused"):
+            return
+        if "failed" in states:
+            job["state"] = "failed"
+            self.alert("problem", f"job {job['id']}", f"{job['name']}: some frames failed",
+                       "Open the render farm page to see why.")
+        elif job["stage"] == "preview":
+            job["state"] = "previewed"
+            self.alert("finished", f"job {job['id']}", f"{job['name']}: preview ready",
+                       "Have a look, then start the full render.")
+        else:
+            job["state"] = "joining"
 
     def tick(self):
-        """Every couple of seconds: notice laptops that vanished."""
+        """Every couple of seconds: notice laptops that vanished and jobs that are stuck."""
         now = time.time()
         with self.lock:
             for lid in [x for x, news in self.live.items() if now - news["at"] > AWAY_AFTER]:
-                log(f"{self.laptops[lid]['name']} is gone. Its frame goes to another laptop.")
+                name = self.name(lid)
+                if any(x[2] == lid for x in self.loans):
+                    self.alert("problem", f"gone {lid}", f"{name} dropped out",
+                               "Its frame goes to another laptop.")
+                log(f"{name} is gone. Its frame goes to another laptop.")
                 self.gone(lid)
             # A loan the laptop does not know about means the answer got lost on the way.
             for loan, since in list(self.loans.items()):
                 news = self.live.get(loan[2])
-                if not news or (now - since > 15 and news["at"] > since + 10
-                                and news["task"] != [loan[0], loan[1]]):
+                task = news and news["task"]
+                if not news or (now - since > 15 and news["at"] > since + 10 and not (
+                        task and task["job"] == loan[0] and loan[1] in task["frames"])):
                     del self.loans[loan]
+            for job in self.jobs.values():
+                why = self.stuck(job)
+                if not why or why.startswith("Waiting"):
+                    self.stuck_since.pop(job["id"], None)
+                elif now - self.stuck_since.setdefault(job["id"], now) > 120:
+                    self.stuck_since[job["id"]] = float("inf")      # say it once
+                    self.alert("problem", f"job {job['id']}", f"{job['name']} is stuck", why)
 
     # ------------------------------------------------------------ the web page
 
@@ -272,51 +564,81 @@ class Farm:
             return ""
         if not self.live:
             return "No laptop is connected."
-        able = [x for x in self.live if job["blender"] in self.laptops[x]["blenders"]]
+        reasons = {x: self.cannot(job, x) for x in self.live}
+        able = [x for x, why in reasons.items() if not why]
         if not able:
-            return f"This job needs Blender {job['blender']} and no connected laptop has it."
-        able = [x for x in able if self.fits(job, x)]
+            if any("too small" in why for why in reasons.values()):
+                return ("This scene is too big for every connected laptop that could render it. Tick Processor "
+                        "only for a laptop with plenty of normal memory, or make the textures smaller.")
+            if all(why.startswith("no ") for why in reasons.values()):
+                program = f"Unreal {job['info'].get('unreal')}" if job["kind"] == "unreal" \
+                    else f"Blender {job['blender']}"
+                return f"This job needs {program} and no connected laptop has it."
         if not any(f["state"] == "todo" and x not in f["bad"] for x in able for f in job["frames"].values()):
             return "Every connected laptop failed on this job. Fix the cause, then press Try again."
         if not any(self.live[x]["usable"] for x in able):
             return "Waiting for a laptop to be free."
         return ""
 
+    def job_view(self, job, before):
+        frames = job["frames"]
+        done = [int(n) for n, f in frames.items() if f["state"] == "done"]
+        shares = {}
+        for f in frames.values():
+            if f["state"] == "done":
+                name = self.name(f.get("by"))
+                shares[name] = shares.get(name, 0) + 1
+        left = self.finish(job, self.crew(job)) if job["state"] == "queued" else None
+        full = None
+        if job["state"] == "previewed":     # what would the whole render take?
+            scale = self.preview_scale(job)
+            speeds = [1 / (p * scale) for x in self.live if self.fits(job, x) and (p := self.expect(job, x))]
+            full = len(range(job["range"][0], job["range"][1] + 1, job["range"][2])) / sum(speeds) \
+                if speeds else None
+        return {
+            **{k: job[k] for k in ("id", "name", "kind", "state", "stage", "round", "blender", "warnings",
+                                   "error", "problem", "info", "wishes", "video", "urgent", "sound", "sound_note")},
+            "need": job["need"] if job["measured"] else None,
+            "total": len(frames), "done": len(done), "latest": max(done) if done else None,
+            "previews": sorted(done) if job["stage"] == "preview" else [],
+            "failed": {n: f.get("error", "") for n, f in frames.items() if f["state"] == "failed"},
+            "fixed": {n: f["fixed"] for n, f in frames.items() if f.get("fixed")},
+            "black": [int(n) for n, f in frames.items() if f.get("black")],
+            "checking": [int(n) for n, f in frames.items() if f.get("second")],
+            "helpers": len({x[2] for x in self.loans if x[0] == job["id"]}),
+            "left": left + before if left is not None and before is not None else None, "own_left": left,
+            "full": full, "stuck": self.stuck(job), "shares": shares,
+            "skipped": {self.name(x): why for x in self.live if (why := self.cannot(job, x))}
+            if job["state"] in ("queued", "held", "paused", "previewed") else {}}
+
     def picture_of_everything(self):
         now = time.time()
         with self.lock:
-            jobs = []
-            for job in sorted(self.jobs.values(), key=lambda j: -j["id"]):
-                frames = job["frames"]
-                done = [int(n) for n, f in frames.items() if f["state"] == "done"]
-                failed = {n: f.get("error", "") for n, f in frames.items() if f["state"] == "failed"}
-                helpers = {x[2] for x in self.loans if x[0] == job["id"]}
-                paces = [self.pace(job, x) for x in helpers]
-                speed = sum(1 / p for p in paces if p)
-                left = len(frames) - len(done) - len(failed)
-                shares = {}
-                for f in frames.values():
-                    if f["state"] == "done":
-                        name = self.laptops.get(f.get("by"), {}).get("name", "Removed laptop")
-                        shares[name] = shares.get(name, 0) + 1
-                jobs.append({
-                    **{k: job[k] for k in ("id", "name", "state", "blender", "warnings", "error",
-                                           "problem", "info", "wishes", "video")},
-                    "total": len(frames), "done": len(done), "failed": failed,
-                    "latest": max(done) if done else None, "helpers": len(helpers),
-                    "left": left / speed if speed and job["state"] == "queued" else None,
-                    "stuck": self.stuck(job), "shares": shares})
+            jobs, before = [], 0
+            for job in self.in_order():
+                view = self.job_view(job, before)
+                own = view.pop("own_left")
+                if job["state"] == "queued":
+                    before = before + own if before is not None and own is not None else None
+                jobs.append(view)
+            jobs.sort(key=lambda j: -j["id"])
             laptops = []
+            slowest = min((x["speed"] for x in self.laptops.values() if x.get("speed")), default=None)
             for lid, laptop in self.laptops.items():
                 news = self.live.get(lid)
                 task = None
-                if news and news["task"] and news["task"][0] in self.jobs:
-                    jid, frame = news["task"]
-                    task = {"job": self.jobs[jid]["name"], "frame": frame, "phase": news["phase"],
-                            "seconds": now - self.loans.get((jid, frame, lid), now)}
-                laptops.append({"id": lid, **{k: laptop[k] for k in (
-                    "name", "system", "blenders", "card", "settings", "frames", "seconds")},
+                if news and news["task"] and news["task"]["job"] in self.jobs:
+                    t = news["task"]
+                    task = {"job": self.jobs[t["job"]]["name"], "frame": t["frames"][0], "phase": news["phase"],
+                            "seconds": now - self.loans.get((t["job"], t["frames"][0], lid), now)}
+                laptops.append({
+                    "id": lid, **{k: laptop.get(k) for k in (
+                        "name", "system", "blenders", "card", "settings", "frames", "seconds",
+                        "card_memory", "memory", "unreal")},
+                    "speed": laptop["speed"] / slowest if laptop.get("speed") else None,
                     "online": bool(news), "usable": bool(news and news["usable"]),
+                    "heat": news["heat"] if news else {}, "cooling": bool(news and news["cooling"]),
+                    "note": news["note"] if news else "",
                     "why": news["why"] if news else "Not connected", "task": task})
             laptops.sort(key=lambda x: (not x["online"], x["name"].lower()))
         return {"jobs": jobs, "laptops": laptops,

@@ -8,7 +8,7 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: cmd
@@ -22,6 +22,8 @@ jobs:
           "%FARM_PYTHON%" --version
           "%FARM_PYTHON%" -E -s -m unittest -v tests.test_rules
           if errorlevel 1 exit /b 1
+          "%FARM_PYTHON%" -E -s -m farm.hardware
+          "%FARM_PYTHON%" -E -s -c "import urllib.request as u; from farm.alerts import certificates as c; print('alert server:', u.urlopen('https://ntfy.sh/v1/health', timeout=20, context=c()).read())"
           "%FARM_PYTHON%" -E -s -m unittest -v tests.test_render
       - name: Start files
         shell: pwsh

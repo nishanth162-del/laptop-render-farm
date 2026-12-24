@@ -33,7 +33,7 @@ input:not([type=checkbox]):not([type=file]), select {
   display: block; width: 100%; margin-top: .25rem; padding: .5rem .625rem; font: inherit; font-size: 1rem;
   color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: .375rem;
 }
-.tick { display: flex; gap: .5rem; align-items: flex-start; margin-bottom: 1rem; }
+.tick { display: flex; gap: .5rem; align-items: flex-start; margin-bottom: .75rem; }
 .tick input { margin-top: .2rem; }
 .drop { position: relative; border: 1px dashed var(--quiet); border-radius: .5rem; padding: 1.25rem 1rem; text-align: center; font-size: 1rem; cursor: pointer; }
 .drop.over { border-color: var(--main); background: var(--track); }
@@ -55,13 +55,19 @@ progress::-moz-progress-bar { background: var(--main); }
 .top { display: flex; gap: 1rem; justify-content: space-between; align-items: flex-start; }
 .top > div { min-width: 0; flex: 1; }
 .job img { width: 10rem; max-height: 7rem; object-fit: contain; border-radius: .25rem; background: var(--track); }
+.previews { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+.previews figure { margin: 0; flex: 0 1 12.5rem; }
+.job .previews img { width: 100%; max-height: none; display: block; }
+figcaption { font-size: .8125rem; color: var(--quiet); }
+details { margin: 1rem 0; }
+summary { cursor: pointer; }
 video { width: 100%; max-height: 28rem; border-radius: .375rem; background: #000; margin-top: .75rem; }
 .job .row { margin-top: .75rem; }
 .laptop { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .75rem 1.5rem; align-items: center; }
 .laptop > div:first-child { flex: 1 1 18rem; min-width: 0; }
 .laptop p { margin: .125rem 0 0; }
 .controls { display: flex; gap: .75rem; align-items: end; flex-wrap: wrap; }
-.controls label { width: 10.5rem; white-space: nowrap; }
+.controls label { width: 9.5rem; white-space: nowrap; }
 .controls .tick { width: auto; margin: 0 0 .6rem; }
 .away { opacity: .65; }
 dialog { max-width: 36rem; width: calc(100% - 2rem); border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); color: var(--text); padding: 1.25rem; }

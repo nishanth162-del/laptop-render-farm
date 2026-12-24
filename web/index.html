@@ -44,12 +44,29 @@
         <label>Samples <input name="samples" inputmode="numeric" placeholder="From the file"></label>
         <label id="blender-field" hidden>Blender <select name="blender"></select></label>
       </div>
+      <div class="fields">
+        <label>Voiceover or music (optional) <input id="sound" type="file" accept=".wav,.mp3,.m4a,.aac,.ogg,.flac"></label>
+      </div>
+      <details id="unreal-field" hidden>
+        <summary>This is an Unreal Engine project</summary>
+        <p class="quiet">Choose a .zip of the whole project folder above, and fill in the first and last frame.</p>
+        <label class="tick"><input type="checkbox" name="unreal" value="1"> <span>Render with Unreal</span></label>
+        <div class="fields">
+          <label>Map <input name="map" placeholder="/Game/Maps/City"></label>
+          <label>Level sequence <input name="sequence" placeholder="/Game/Films/Shot1"></label>
+          <label>Width <input name="width" inputmode="numeric" placeholder="1920"></label>
+          <label>Height <input name="height" inputmode="numeric" placeholder="1080"></label>
+          <label>Frames per second <input name="fps" inputmode="numeric" placeholder="30"></label>
+        </div>
+      </details>
+      <label class="tick"><input type="checkbox" name="urgent" value="1"> <span>Urgent: render this before the other jobs</span></label>
       <label id="scripts-field" class="tick" hidden>
         <input type="checkbox" name="scripts" value="1">
         <span>Let Python scripts inside this project run. Only for projects you made yourself.</span>
       </label>
       <div class="row">
-        <button class="main">Add to the farm</button>
+        <button class="main">Render</button>
+        <button name="preview" value="1">Quick preview first</button>
         <span id="upload-note" class="quiet" role="status"></span>
       </div>
     </form>
@@ -66,6 +83,32 @@
       <button id="add-laptop" type="button">Add a laptop</button>
     </div>
     <div id="laptops"></div>
+  </section>
+
+  <section aria-labelledby="alerts-title">
+    <h2 id="alerts-title">Phone alerts</h2>
+    <div class="panel">
+      <label class="tick"><input id="alerts-on" type="checkbox"> <span>Send alerts to my phone</span></label>
+      <div id="alerts-more" hidden>
+        <ol>
+          <li>Install the free app <b>ntfy</b> on your phone, from the App Store or Google Play. It needs no account.</li>
+          <li>In the app, add a subscription to this topic: <b id="alerts-topic"></b></li>
+          <li><button id="alerts-test" type="button">Send a test</button> <span id="alerts-note" class="quiet" role="status"></span></li>
+        </ol>
+        <label class="tick"><input id="alerts-finished" type="checkbox"> <span>When a render or preview is finished</span></label>
+        <label class="tick"><input id="alerts-problem" type="checkbox"> <span>When something needs you: a laptop drops out or gets too hot, or a render is stuck</span></label>
+        <p class="quiet">The names of your renders and laptops pass through ntfy's server. Anyone who knows the topic can read the alerts, so keep it to yourself.</p>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="addon-title">
+    <h2 id="addon-title">Send from Blender</h2>
+    <div class="panel">
+      <p>Adds a <b>Render farm</b> box to Blender's Render properties. It packs the open scene and sends it here.</p>
+      <p><a class="button" href="/api/blender-addon.zip" download>Download the Blender add-on</a></p>
+      <p class="quiet">In Blender, open Edit &gt; Preferences &gt; Add-ons, choose Install or Install from Disk, and pick the zip. Do not unzip it. It holds this farm's join code, so do not share it.</p>
+    </div>
   </section>
 </main>
 

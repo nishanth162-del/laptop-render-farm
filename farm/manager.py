@@ -20,17 +20,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import idle
+from . import addon, ed25519, idle, looks, unreal, update
+from .alerts import Alerts
 from .common import (DEFAULT_PORT, PROTOCOL, ROOT, WINDOWS, blender_command, clean_code, find_blenders, is_zip,
                      lan_ip, log, make_code, newest, quiet_process, read_json, replace, sha256,
                      sha256_file, sign, signature_ok, unpack_project, write_json)
 from .jobs import Farm
 
 MAX_FRAME = 512 << 20           # a single picture larger than this is a mistake
-WORKER_FILES = ["run.py", "farm/__init__.py", "farm/common.py", "farm/idle.py", "farm/client.py",
-                "farm/renderer.py", "farm/worker.py", "blender_scripts/devices.py",
-                "blender_scripts/render_frames.py", "Start-Laptop.bat", "Start-With-Windows.bat",
-                "find_python.bat", "start-laptop.sh"]
+SOUNDS = (".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac")
+WORKER_FILES = ["run.py", "Start-Laptop.bat", "Start-With-Windows.bat", "find_python.bat",
+                "start-laptop.sh", *update.FILES]
 
 
 class Problem(Exception):
@@ -47,12 +47,15 @@ class Manager:
         (folder / "jobs").mkdir(parents=True, exist_ok=True)
         self.config = read_json(folder / "config.json") or {
             "key": clean_code(make_code(24)), "password": make_code(12), "farm": secrets.token_hex(8)}
-        write_json(folder / "config.json", self.config)
-        if not WINDOWS:
-            os.chmod(folder / "config.json", 0o600)
+        self.config.setdefault("maker", ed25519.new_secret().hex())     # signs new laptop apps
+        app = self.config.setdefault("app", {"number": 0, "fingerprint": ""})
+        if app["fingerprint"] != update.fingerprint():
+            app.update(number=app["number"] + 1, fingerprint=update.fingerprint())
+        self.write_config()
         self.port = port
         self.blenders = blenders
-        self.farm = Farm(folder)
+        self.alerts = Alerts(self)
+        self.farm = Farm(folder, self.alerts.send)
         self.sessions = {}      # cookie -> was it opened on this computer?
         self.tickets = set()    # one-time links printed at the start
         self.nonces = {}
@@ -64,6 +67,11 @@ class Manager:
                 self.chores.put(("check", job))
             elif job["state"] == "joining":
                 self.chores.put(("join", job))
+
+    def write_config(self):
+        write_json(self.folder / "config.json", self.config)
+        if not WINDOWS:
+            os.chmod(self.folder / "config.json", 0o600)
 
     # ----------------------------------------------------------- Blender chores
 
@@ -78,41 +86,60 @@ class Manager:
         folder = self.farm.dir(job)
         try:
             unpack_project(folder / "package", job["blend"], folder / "project")
-            report = folder / "check.json"
-            self.blender(job, "check_project.py", folder / "project" / job["blend"],
-                         folder / "project", report, timeout=1800)
-            info = read_json(report) or {"error": "Blender could not open this project."}
+            if job["kind"] == "unreal":
+                info = {**job["info"], "fps_base": 1, "step": 1}
+            else:
+                report = folder / "check.json"
+                self.blender(job, "check_project.py", folder / "project" / job["blend"], folder / "project",
+                             report, folder / "project-sound.flac", json.dumps(job["wishes"]), timeout=3600)
+                info = read_json(report) or {"error": "Blender could not open this project."}
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile) as problem:
             info = {"error": f"The project could not be read: {problem}"}
         finally:
             shutil.rmtree(folder / "project", ignore_errors=True)
         self.farm.checked(job, info)
 
+    def added_sound(self, job):
+        """The sound file somebody added to this job, if any."""
+        return next(self.farm.dir(job).glob("sound.*"), None)
+
     def join(self, job):
         folder = self.farm.dir(job)
         info = job["info"]
         names = [self.farm.picture(job, n).name for n in sorted(map(int, job["frames"]))
                  if self.farm.picture(job, n).exists()]
-        out = folder / "joining.mp4"
-        out.unlink(missing_ok=True)
+        complete = len(names) == len(job["frames"]) and info.get("step", 1) == 1
+        project_sound = folder / "project-sound.flac"       # only fits if no frame is missing
+        sounds = [str(project_sound)] if complete and project_sound.exists() else []
+        if self.added_sound(job):
+            sounds.append(str(self.added_sound(job)))
+        out, report = folder / "joining.mp4", folder / "joined.json"
+        for old in (out, report):
+            old.unlink(missing_ok=True)
         plan = folder / "join.json"
-        write_json(plan, {"folder": str(folder / "frames"), "names": names, "out": str(out),
-                          "fps": info["fps"], "fps_base": info["fps_base"]})
+        write_json(plan, {"folder": str(self.farm.pictures(job)), "names": names, "out": str(out),
+                          "fps": info["fps"], "fps_base": info["fps_base"], "sounds": sounds,
+                          "report": str(report)})
         try:
             self.blender(job, "join_video.py", plan)
         except (OSError, KeyError, subprocess.SubprocessError) as problem:
             log(f"Joining failed: {problem}")
+        told = read_json(report) or {}
         with self.farm.lock:
             good = out.exists() and out.stat().st_size > 0
             if good:
                 replace(out, self.farm.video(job))
             job["video"] = good or self.farm.video(job).exists()
             job["error"] = "" if good else "The frames are ready, but they could not be joined into a video."
+            job["sound_note"] = told.get("note", "")
             if job["state"] == "joining":
                 job["state"] = "failed" if any(
                     f["state"] == "failed" for f in job["frames"].values()) else "done"
             self.farm.changed = True
         log(f"{job['name']}: " + ("video ready" if good else "video could not be made"))
+        self.alerts.send("finished" if good else "problem", f"job {job['id']}",
+                         f"{job['name']} is finished" if good else f"{job['name']}: no video",
+                         "The video is ready on the render farm page." if good else job["error"])
 
     def chores_loop(self):
         while True:
@@ -175,12 +202,36 @@ class Manager:
             raise Problem("This is not a Blender project. Choose a .blend file, or a .zip that holds one.")
         return (re.sub(r"[^\w\-. ]", "_", Path(name).stem)[:80].strip(". ") or "project") + ".blend"
 
-    def new_job(self, name, upload, sha, blender, wishes):
+    def unreal_project(self, package, wishes):
+        """Reads the .uproject inside a zip, and checks what a render needs to know."""
+        if not is_zip(package):
+            raise Problem("An Unreal project must be a .zip of its whole folder.")
+        with zipfile.ZipFile(package) as z:
+            projects = [x for x in z.namelist() if x.lower().endswith(".uproject")]
+            if len(projects) != 1:
+                raise Problem("The zip must hold exactly one .uproject file.")
+            engine = unreal.project_info(z.read(projects[0]).decode("utf-8-sig", "replace"))
+        if not engine:
+            raise Problem("This project uses a self-built Unreal Engine, which the farm cannot find on laptops.")
+        for name in ("map", "sequence"):
+            if not re.fullmatch(r"/Game/[\w/.\-]+", wishes.get(name, "")):
+                raise Problem(f"Fill in the {name} as a path like /Game/Films/Shot1.")
+        if "start" not in wishes or "end" not in wishes:
+            raise Problem("Fill in the first and last frame of the sequence.")
+        return projects[0].replace("\\", "/"), engine
+
+    def new_job(self, name, upload, sha, blender, wishes, urgent=False, kind="blender"):
         if blender not in self.blenders:
             raise Problem(f"Blender {blender} is not installed on the manager.")
-        blend = self.project_inside(upload, name)
+        if kind == "unreal":
+            blend, engine = self.unreal_project(upload, wishes)
+        else:
+            blend = self.project_inside(upload, name)
         job = self.farm.add(Path(name).stem[:80] or "Project", blend, os.path.getsize(upload),
-                            sha, blender, wishes)
+                            sha, blender, wishes, urgent, kind)
+        if kind == "unreal":
+            job["info"] = {"unreal": engine, "fps": wishes["fps"], "width": wishes["width"],
+                           "height": wishes["height"], "engine": "UNREAL"}
         (self.farm.dir(job) / "frames").mkdir(parents=True)
         shutil.move(upload, self.farm.dir(job) / "package")
         self.chores.put(("check", job))
@@ -195,9 +246,16 @@ class Manager:
                 item.compress_type = zipfile.ZIP_DEFLATED
                 item.external_attr = (0o755 if name.endswith(".sh") else 0o644) << 16
                 z.writestr(item, (ROOT / name).read_bytes())
-            z.writestr("laptop-render-farm/join.json", json.dumps(
-                {"manager": address, "key": self.config["key"], "farm": self.config["farm"]}))
+            z.writestr("laptop-render-farm/join.json", json.dumps(self.invitation(address)))
+            z.writestr("laptop-render-farm/update/state.json", json.dumps({"number": self.config["app"]["number"]}))
         return out.getvalue()
+
+    def invitation(self, address):
+        return {"manager": address, "key": self.config["key"], "farm": self.config["farm"],
+                "maker": self.maker()}
+
+    def maker(self):
+        return ed25519.public(bytes.fromhex(self.config["maker"])).hex()
 
 
 # --------------------------------------------------------------------- the web
@@ -378,43 +436,46 @@ class Handler(BaseHTTPRequestHandler):
     def laptop(self, method, steps):
         what = steps[0] if steps else ""
         if method == "GET" and what == "hello":
-            return self.reply({"farm": self.boss.config["farm"], "protocol": PROTOCOL})
+            return self.reply({"farm": self.boss.config["farm"], "protocol": PROTOCOL,
+                               "maker": self.boss.maker(), "version": self.boss.config["app"]["number"]})
+        if method == "GET" and what == "update":
+            c = self.boss.config
+            return self.reply(update.pack(bytes.fromhex(c["maker"]), c["farm"], c["app"]["number"]))
         if method == "GET" and what == "project" and len(steps) == 2:
             job = self.job(steps[1])
             return self.send_file(self.farm.dir(job) / "package", "application/octet-stream", job["sha"])
         if method == "POST" and what == "beat":
-            return self.reply(self.farm.heard(self.json_body()))
+            return self.reply({**self.farm.heard(self.json_body()),
+                               "version": self.boss.config["app"]["number"]})
         if method == "POST" and what == "take":
             return self.reply(self.farm.take(self.json_body()["id"]) or {})
         if method == "POST" and what == "return":
             d = self.json_body()
-            self.farm.returned(d["job"], d["frame"], d["id"], d["error"])
+            self.farm.returned(d["job"], d["frames"], d["id"], d["error"])
             return self.reply({})
         if method == "POST" and what == "bye":
             self.farm.gone(self.json_body()["id"])
             return self.reply({})
-        if method == "POST" and what == "frame" and len(steps) == 5:
+        if method == "POST" and what == "frame" and len(steps) == 3:
             return self.picture(*steps[1:])
+        if method == "POST" and what == "submit":       # the button inside Blender
+            return self.submit(local=False)
         raise Problem("Not found.", 404)
 
-    def picture(self, jid, frame, lid, seconds):
+    def picture(self, jid, frame):
         path, sha = self.file_body(MAX_FRAME)
         try:
             job = self.farm.jobs.get(int(jid))
             if not job or frame not in job["frames"]:
                 return self.reply({"used": False})      # deleted meanwhile
-            with open(path, "rb") as f:
-                head = f.read(8)
-                f.seek(-8, 2)
-                tail = f.read(8)
-            if sha != self.headers.get("X-Body") or head != b"\x89PNG\r\n\x1a\n" or tail[:4] != b"IEND":
+            if sha != self.headers.get("X-Body") or not whole_png(path):
                 raise Problem("The picture arrived damaged.")
+            look = self.query.get("look")
+            report = {"round": int(self.query["round"]), "seconds": float(self.query["seconds"]),
+                      "memory": int(self.query.get("memory") or 0), "look": look if looks.valid(look) else None}
             with self.farm.lock:
-                if job["id"] not in self.farm.jobs:
-                    return self.reply({"used": False})
-                if job["frames"][frame]["state"] != "done":
-                    replace(path, self.farm.picture(job, frame))
-                used = self.farm.finished(job, int(frame), lid, float(seconds))
+                used = job["id"] in self.farm.jobs and self.farm.arrived(
+                    job, int(frame), self.query["laptop"], report, path)
                 if job["state"] == "joining" and used:
                     self.boss.chores.put(("join", job))
             self.reply({"used": used})
@@ -494,7 +555,8 @@ class Handler(BaseHTTPRequestHandler):
         if steps == ["state"]:
             return self.reply({**self.farm.picture_of_everything(), "local": bool(local and self.here()),
                                "blenders": sorted(self.boss.blenders), "newest": newest(self.boss.blenders),
-                               "folder": str(self.boss.folder)})
+                               "folder": str(self.boss.folder), "alerts": self.boss.alerts.view(),
+                               "unreal": sorted({v for x in self.farm.laptops.values() for v in x.get("unreal", [])})})
         if steps == ["join"]:
             key = self.boss.config["key"]
             return self.reply({"address": self.address(), "password": self.boss.config["password"],
@@ -502,6 +564,9 @@ class Handler(BaseHTTPRequestHandler):
         if steps == ["laptop-app.zip"]:
             return self.reply(self.boss.laptop_app(self.address()), kind="application/zip", extra=[
                 ("Content-Disposition", 'attachment; filename="laptop-render-farm.zip"')])
+        if steps == ["blender-addon.zip"]:
+            return self.reply(addon.pack(self.boss.invitation(self.address())), kind="application/zip", extra=[
+                ("Content-Disposition", 'attachment; filename="render-farm-blender-addon.zip"')])
         if len(steps) >= 3 and steps[0] == "jobs":
             job = self.job(steps[1])
             safe = re.sub(r"[^A-Za-z0-9_-]+", "_", job["name"]).strip("_") or "video"
@@ -515,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
                 with tempfile.TemporaryDirectory(dir=self.boss.folder) as t:
                     pack = Path(t) / "frames.zip"
                     with zipfile.ZipFile(pack, "w", zipfile.ZIP_STORED) as z:
-                        for f in sorted((self.farm.dir(job) / "frames").glob("*.png")):
+                        for f in sorted(self.farm.pictures(job).glob("*.png")):
                             z.write(f, f.name)
                     return self.send_file(pack, "application/zip", download=f"{safe}_frames.zip")
         raise Problem("Not found.", 404)
@@ -528,23 +593,68 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem(f"'{name}' must be a whole number from {low} to {high}.")
         return int(text)
 
+    def submit(self, local):
+        """A new project, from the web page or from the button inside Blender."""
+        kind = "unreal" if self.query.get("kind") == "unreal" else "blender"
+        wishes = {"start": self.number("start", 0, 1048574), "end": self.number("end", 0, 1048574),
+                  "percent": self.number("percent", 1, 400), "samples": self.number("samples", 1, 100000)}
+        wishes = {k: v for k, v in wishes.items() if v is not None}
+        if kind == "unreal":
+            wishes.update(map=self.query.get("map", "").strip(), sequence=self.query.get("sequence", "").strip(),
+                          fps=self.number("fps", 1, 240) or 30, width=self.number("width", 16, 16384) or 1920,
+                          height=self.number("height", 16, 16384) or 1080)
+        elif self.query.get("preview") == "1":
+            wishes["preview"] = True
+        if self.query.get("scripts") == "1":
+            if not local:
+                raise Problem("Python scripts can only be allowed on the manager's own computer.", 403)
+            wishes["allow_scripts"] = True
+        path, sha = self.file_body()
+        try:
+            if self.nonce and sha != self.headers.get("X-Body"):
+                raise Problem("The project arrived damaged.")
+            job = self.boss.new_job(self.query.get("name", "project.blend"), path, sha,
+                                    self.query.get("blender") or newest(self.boss.blenders), wishes,
+                                    self.query.get("urgent") == "1", kind)
+        finally:
+            Path(path).unlink(missing_ok=True)
+        self.reply({"id": job["id"]})
+
+    def sound(self, job):
+        """Lay a voiceover or music under the video."""
+        name = Path(self.query.get("name", ""))
+        if name.suffix.lower() not in SOUNDS:
+            raise Problem("Choose a sound file: " + ", ".join(x[1:] for x in SOUNDS) + ".")
+        path, _ = self.file_body()
+        with self.farm.lock:
+            self.remove_sound(job)
+            shutil.move(path, self.farm.dir(job) / f"sound{name.suffix.lower()}")
+            job["sound"] = name.name[:120]
+            self.rejoin(job)
+        self.reply({})
+
+    def remove_sound(self, job):
+        old = self.boss.added_sound(job)
+        if old:
+            old.unlink()
+        job.update(sound=None, sound_note="")
+
+    def rejoin(self, job):
+        """Make the video again if there already was one, or one is being made."""
+        self.farm.changed = True
+        if job["stage"] == "full" and job["state"] in ("done", "failed", "joining") and any(
+                f["state"] == "done" for f in job["frames"].values()):
+            job["state"] = "joining"
+            self.boss.chores.put(("join", job))
+
     def act(self, steps, local):
         if steps == ["jobs"]:
-            wishes = {"start": self.number("start", 0, 1048574), "end": self.number("end", 0, 1048574),
-                      "percent": self.number("percent", 1, 400), "samples": self.number("samples", 1, 100000)}
-            wishes = {k: v for k, v in wishes.items() if v is not None}
-            if self.query.get("scripts") == "1":
-                if not local:
-                    raise Problem("Python scripts can only be allowed on the manager's own computer.", 403)
-                wishes["allow_scripts"] = True
-            path, sha = self.file_body()
-            try:
-                job = self.boss.new_job(self.query.get("name", "project.blend"), path, sha,
-                                        self.query.get("blender") or newest(self.boss.blenders), wishes)
-            finally:
-                Path(path).unlink(missing_ok=True)
-            return self.reply({"id": job["id"]})
+            return self.submit(local)
+        if len(steps) == 3 and steps[0] == "jobs" and steps[2] == "sound":
+            return self.sound(self.job(steps[1]))
         data = self.json_body()
+        if len(steps) == 2 and steps[0] == "alerts":
+            return self.reply(self.boss.alerts.change(steps[1], data))
         if len(steps) == 3 and steps[0] == "jobs":
             job, action = self.job(steps[1]), steps[2]
             with self.farm.lock:
@@ -555,10 +665,15 @@ class Handler(BaseHTTPRequestHandler):
                     job["state"] = "paused"
                 elif action == "retry" and state in ("failed", "queued"):
                     self.farm.retry(job)
-                elif action == "video" and state in ("done", "failed") and any(
-                        f["state"] == "done" for f in job["frames"].values()):
-                    job["state"] = "joining"
-                    self.boss.chores.put(("join", job))
+                elif action == "approve" and state == "previewed":
+                    self.farm.approve(job)
+                elif action == "urgent":
+                    job["urgent"] = bool(data.get("urgent"))
+                elif action == "silent":
+                    self.remove_sound(job)
+                    self.rejoin(job)
+                elif action == "video" and state in ("done", "failed"):
+                    self.rejoin(job)
                 elif action == "delete":
                     self.farm.delete(job)
                 else:
@@ -577,12 +692,37 @@ class Handler(BaseHTTPRequestHandler):
                         settings["mode"] = data["mode"]
                     if type(data.get("idle_minutes")) is int and 1 <= data["idle_minutes"] <= 240:
                         settings["idle_minutes"] = data["idle_minutes"]
+                    if type(data.get("hot")) is int and 50 <= data["hot"] <= 105:
+                        settings["hot"] = data["hot"]
                     for name in ("battery", "cpu_only"):
                         if type(data.get(name)) is bool:
                             settings[name] = data[name]
+                    if "cpu_only" in data:      # other memory counts now, so give it a new chance
+                        for job in self.farm.jobs.values():
+                            job["too_small"].pop(steps[1], None)
                 self.farm.changed = True
             return self.reply({})
         raise Problem("Not found.", 404)
+
+
+def whole_png(path):
+    """Every part of the picture carries a checksum, so damage shows."""
+    import zlib
+    try:
+        with open(path, "rb") as f:
+            if f.read(8) != b"\x89PNG\r\n\x1a\n":
+                return False
+            while True:
+                head = f.read(8)
+                size, kind = int.from_bytes(head[:4], "big"), head[4:]
+                if len(head) != 8 or size > MAX_FRAME:
+                    return False
+                if zlib.crc32(kind + f.read(size)) != int.from_bytes(f.read(4), "big"):
+                    return False
+                if kind == b"IEND":
+                    return True
+    except OSError:
+        return False
 
 
 class Server(ThreadingHTTPServer):

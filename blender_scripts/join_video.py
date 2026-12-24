@@ -34,6 +34,25 @@ for name in names[1:]:
 if hasattr(strip, "frame_final_duration"):
     strip.frame_final_duration = len(names)
 
+notes = []
+length = len(names) * r.fps_base / r.fps
+for i, path in enumerate(plan["sounds"]):
+    try:
+        sound = strips.new_sound(f"sound {i}", path, 2 + i, 1)
+    except Exception as problem:
+        sound = None
+        print(problem)
+    heard = getattr(sound, "frame_duration", 0) * r.fps_base / r.fps if sound else 0
+    if not heard:
+        notes.append("The sound file could not be read, so it is not in the video.")
+    elif os.path.basename(path).startswith("sound.") and abs(heard - length) > 1:
+        notes.append(f"The sound is {abs(heard - length):.0f} seconds "
+                     + ("longer than the video, so its end is cut off." if heard > length
+                        else "shorter than the video, so the end is silent."))
+scene.frame_start, scene.frame_end = 1, len(names)
+with open(plan["report"], "w", encoding="utf-8") as f:
+    json.dump({"note": " ".join(notes)}, f)
+
 image = r.image_settings
 if hasattr(image, "media_type"):        # Blender 5
     image.media_type = "VIDEO"
@@ -42,7 +61,8 @@ r.ffmpeg.format = "MPEG4"
 r.ffmpeg.codec = "H264"
 r.ffmpeg.constant_rate_factor = "HIGH"
 r.ffmpeg.ffmpeg_preset = "GOOD"
-r.ffmpeg.audio_codec = "NONE"
+r.ffmpeg.audio_codec = "AAC" if plan["sounds"] else "NONE"
+r.ffmpeg.audio_bitrate = 192
 r.use_sequencer = True
 r.use_file_extension = False
 r.filepath = out

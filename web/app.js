@@ -22,6 +22,16 @@ function time(seconds) {
   return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
+// "about 2 h 5 min left, done around Tue 03:40"
+function eta(seconds) {
+  const at = new Date(Date.now() + seconds * 1000);
+  const day = at.toDateString() === new Date().toDateString() ? {} : { weekday: "short" };
+  return `about ${time(seconds)} left, done around ${at.toLocaleString([], { ...day, hour: "numeric", minute: "2-digit" })}`;
+}
+
+const list = (numbers, most = 12) => numbers.slice(0, most).join(", ") + (numbers.length > most ? "…" : "");
+const gigabytes = megabytes => `${(megabytes / 1024).toFixed(megabytes < 10240 ? 1 : 0)} GB`;
+
 const frames = n => `${n} ${n === 1 ? "frame" : "frames"}`;
 
 async function ask(path, data) {
@@ -59,47 +69,79 @@ $("login-form").addEventListener("submit", async event => {
 // ------------------------------------------------------------------- renders
 
 const STATES = {
-  checking: "Checking the project", held: "Needs a look", queued: "In line", paused: "Paused",
+  checking: "Checking the project", held: "Needs a look", previewed: "Preview ready", queued: "In line", paused: "Paused",
   joining: "Joining the frames into a video", done: "Finished", failed: "Some frames failed", broken: "Cannot render",
 };
 
+async function sendSound(job, file) {
+  const answer = await fetch(`/api/jobs/${job}/sound?name=${encodeURIComponent(file.name)}`,
+    { method: "POST", headers: { "X-Farm": "1" }, body: file });
+  if (!answer.ok) throw new Error((await answer.json()).error);
+}
+
+function soundButton(job) {
+  const pick = make("input", { type: "file", accept: $("sound").accept, hidden: true, onchange: async () => {
+    if (!pick.files[0]) return;
+    try { await sendSound(job.id, pick.files[0]); } catch (problem) { alert(problem.message); }
+    refresh();
+  } });
+  return make("span", {}, pick, make("button", { type: "button", onclick: () => pick.click() }, job.sound ? "Change sound" : "Add sound"));
+}
+
 function jobView(job) {
-  const base = `jobs/${job.id}/`;
-  const button = (text, action, kind = "") =>
-    make("button", { type: "button", className: kind, onclick: () => act(base + action) }, text);
+  const base = `jobs/${job.id}/`, preview = job.stage === "preview";
+  const button = (text, action, kind = "", data = {}) =>
+    make("button", { type: "button", className: kind, onclick: () => act(base + action, data) }, text);
   let status = STATES[job.state];
-  if (job.state === "queued" && job.helpers) status = `Rendering on ${job.helpers} ${job.helpers === 1 ? "laptop" : "laptops"}`;
-  const facts = [status];
+  if (job.state === "queued" && job.helpers)
+    status = `${preview ? "Quick preview" : "Rendering"} on ${job.helpers} ${job.helpers === 1 ? "laptop" : "laptops"}`;
+  const facts = [job.urgent && !job.video ? "Urgent" : "", status].filter(Boolean);
   if (job.total) facts.push(`${job.done} of ${frames(job.total)}`);
-  if (job.left) facts.push(`about ${time(job.left)} left`);
+  if (job.left) facts.push(eta(job.left));
+  if (job.full) facts.push(`the full render takes roughly ${time(job.full)}`);
   const shares = Object.entries(job.shares).sort((a, b) => b[1] - a[1]).map(([n, c]) => `${n} ${c}`).join(", ");
+  const small = text => make("p", { className: "quiet" }, make("small", {}, text));
 
   const buttons = make("div", { className: "row" });
   if (job.state === "held") buttons.append(button("Render anyway", "start"));
+  if (job.state === "previewed") buttons.append(button("Looks right, render it all", "approve", "main"));
   if (job.state === "paused") buttons.append(button("Continue", "resume", "main"));
   if (job.state === "queued") buttons.append(button("Pause", "pause"));
-  if (job.state === "failed" || (job.state === "queued" && job.problem)) buttons.append(button("Try again", "retry", "main"));
+  if (job.state === "failed" || (job.state === "queued" && (job.problem || /failed|too big/.test(job.stuck)))) buttons.append(button("Try again", "retry", "main"));
+  if (["queued", "paused", "held", "previewed"].includes(job.state)) buttons.append(button(job.urgent ? "Not urgent" : "Make urgent", "urgent", "", { urgent: !job.urgent }));
   if (job.video) buttons.append(make("a", { className: "button main", href: `/api/${base}video?download` }, "Download video"));
-  if (!job.video && job.done && (job.state === "failed" || job.state === "done")) buttons.append(button("Make the video", "video"));
+  if (!job.video && !preview && job.done && (job.state === "failed" || job.state === "done")) buttons.append(button("Make the video", "video"));
+  if (!["checking", "broken"].includes(job.state)) buttons.append(soundButton(job));
+  if (job.sound) buttons.append(button("Remove sound", "silent"));
   if (job.done) buttons.append(make("a", { className: "button", href: `/api/${base}frames.zip` }, "Download frames"));
   buttons.append(make("button", { type: "button", onclick: () => {
     if (confirm(`Delete "${job.name}" with its frames and video?`)) act(base + "delete");
   } }, "Delete"));
 
-  const failed = Object.keys(job.failed);
+  const failed = Object.keys(job.failed), fixed = Object.entries(job.fixed), skipped = Object.entries(job.skipped);
+  const picture = n => make("img", { src: `/api/${base}frame/${n}?round=${job.round}`, alt: `Frame ${n}` });
   return make("article", { className: "panel job" },
     make("div", { className: "top" },
       make("div", {},
         make("h3", {}, job.name),
         make("p", { className: "quiet" }, facts.join(" · ")),
         job.stuck && make("p", {}, job.stuck),
-        shares && make("p", { className: "quiet" }, make("small", {}, `Frames by laptop: ${shares}`))),
-      job.latest !== null && !job.video
-        ? make("img", { src: `/api/${base}frame/${job.latest}`, alt: `Frame ${job.latest}` }) : null),
-    job.total ? make("progress", { max: job.total, value: job.done, "aria-label": "Frames finished" }) : null,
+        shares && small(`Frames by laptop: ${shares}`),
+        job.need && small(`Memory for this scene: ${gigabytes(job.need)}`),
+        skipped.length && !job.stuck ? small("Not used: " + skipped.map(([n, why]) => `${n} (${why})`).join(", ")) : null,
+        (job.sound || job.info.has_sound) && !preview
+          ? small("Sound: " + [job.info.has_sound && "from the project", job.sound].filter(Boolean).join(" and ")) : null),
+      job.latest !== null && !job.video && !preview ? picture(job.latest) : null),
+    job.previews.length ? make("div", { className: "previews" }, ...job.previews.map(n =>
+      make("figure", {}, picture(n), make("figcaption", {}, `Frame ${n}`)))) : null,
+    job.total && !job.video ? make("progress", { max: job.total, value: job.done, "aria-label": "Frames finished" }) : null,
     ...job.warnings.filter(() => job.state === "held").map(w => make("p", { className: "notice" }, w)),
     job.error && make("p", { className: "bad" }, job.error),
-    failed.length ? make("p", { className: "bad" }, `Failed frames: ${failed.slice(0, 20).join(", ")}${failed.length > 20 ? "…" : ""}`) : null,
+    job.sound_note && make("p", { className: "notice" }, job.sound_note),
+    failed.length ? make("p", { className: "bad" }, `Failed frames: ${list(failed, 20)}`) : null,
+    fixed.length ? small("Rendered again because they looked wrong: " + list(fixed.map(([n, why]) => `${n} (${why})`), 6)) : null,
+    job.checking.length ? small(`Being checked a second time: ${list(job.checking)}`) : null,
+    job.black.length ? small(`Black on a second try too, so kept: frame ${list(job.black)}`) : null,
     job.problem && make("p", { className: "notice" }, `Last problem: ${job.problem}`),
     job.video && make("video", { src: `/api/${base}video`, controls: true, preload: "metadata" }),
     buttons);
@@ -113,9 +155,16 @@ function laptopView(laptop) {
   if (laptop.task) {
     const t = laptop.task;
     status = `${t.job}, frame ${t.frame}: ${t.phase.toLowerCase()}, ${time(t.seconds)}`;
-  } else if (laptop.usable) status = "Free, waiting for work";
-  const about = [laptop.card.names.join(", ") || "No supported graphics card, uses the processor",
-    `Blender ${laptop.blenders.join(", ")}`, laptop.system];
+  } else if (laptop.note) status = laptop.note;
+  else if (laptop.usable) status = "Free, waiting for work";
+  const card = laptop.card.names.join(", ");
+  const about = [card ? card + (laptop.card_memory ? `, ${gigabytes(laptop.card_memory)}` : "") : "No supported graphics card, uses the processor",
+    laptop.memory ? `${gigabytes(laptop.memory)} memory` : "",
+    laptop.speed ? (laptop.speed < 1.05 ? "Speed 1 (the slowest)" : `Speed ${laptop.speed.toFixed(1)} times the slowest`) : "",
+    laptop.unreal && laptop.unreal.length ? `Unreal ${laptop.unreal.join(", ")}` : "",
+    `Blender ${laptop.blenders.join(", ")}`, laptop.system].filter(Boolean);
+  const heat = [["Graphics card", laptop.heat.card], ["Processor", laptop.heat.processor]].filter(x => x[1]);
+  if (heat.length) about.push(heat.map(([n, t]) => `${n} ${t} °C`).join(", "));
   if (laptop.frames) about.push(`${frames(laptop.frames)}, ${time(laptop.seconds / laptop.frames)} each`);
   const s = laptop.settings;
   const mode = make("select", { onchange: e => save({ mode: e.target.value }) },
@@ -130,6 +179,9 @@ function laptopView(laptop) {
       make("label", {}, "Render", mode),
       s.mode === "idle" && make("label", {}, "After (minutes)",
         make("input", { type: "number", min: 1, max: 240, value: s.idle_minutes, onchange: e => save({ idle_minutes: Number(e.target.value) }) })),
+      make("label", {}, "Pause above (°C)",
+        make("input", { type: "number", min: 50, max: 105, value: s.hot, title: "For the graphics card. The processor may get 10 degrees hotter.",
+          onchange: e => save({ hot: Number(e.target.value) }) })),
       tick("battery", "On battery too"), tick("cpu_only", "Processor only"),
       !laptop.online && make("button", { type: "button", onclick: () => act(`laptops/${laptop.id}/remove`) }, "Remove")));
 }
@@ -179,6 +231,13 @@ async function refresh() {
   $("summary").textContent = `${online.length} of ${state.laptops.length} laptops connected, ${busy.length} rendering. `
     + `${Math.floor(state.free_disk / 1e9)} GB free on this disk.`;
   $("scripts-field").hidden = !state.local;
+  $("unreal-field").hidden = !state.unreal.length;
+  $("alerts-on").checked = state.alerts.on;
+  $("alerts-more").hidden = !state.alerts.on;
+  $("alerts-topic").textContent = state.alerts.topic;
+  $("alerts-finished").checked = state.alerts.finished;
+  $("alerts-problem").checked = state.alerts.problem;
+  if (state.alerts.error) $("alerts-note").textContent = `The last alert was not sent: ${state.alerts.error}`;
   $("blender-field").hidden = state.blenders.length < 2;
   const pick = document.querySelector("[name=blender]");
   if (pick.options.length !== state.blenders.length)
@@ -201,17 +260,27 @@ $("new-form").addEventListener("submit", event => {
   event.preventDefault();
   const form = event.target, file = $("file").files[0];
   if (!file || uploading) return;
-  const query = new URLSearchParams({ name: file.name });
-  for (const name of ["start", "end", "percent", "samples", "blender"]) if (form.elements[name].value) query.set(name, form.elements[name].value);
+  const query = new URLSearchParams({ name: file.name }), sound = $("sound").files[0];
+  const unreal = form.elements.unreal.checked;
+  if (unreal) query.set("kind", "unreal");
+  if (form.elements.urgent.checked) query.set("urgent", "1");
+  if (event.submitter && event.submitter.name === "preview" && !unreal) query.set("preview", "1");
+  const names = ["start", "end", "percent", "samples", "blender"].concat(unreal ? ["map", "sequence", "width", "height", "fps"] : []);
+  for (const name of names) if (form.elements[name].value) query.set(name, form.elements[name].value);
   if (form.elements.scripts.checked) query.set("scripts", "1");
   const send = new XMLHttpRequest();
-  const finish = text => { uploading = false; form.querySelector(".main").disabled = false; $("upload-note").textContent = text; };
+  const buttons = off => form.querySelectorAll("button").forEach(b => { b.disabled = off; });
+  const finish = text => { uploading = false; buttons(false); $("upload-note").textContent = text; };
   send.open("POST", "/api/jobs?" + query);
   send.setRequestHeader("X-Farm", "1");
   send.upload.onprogress = e => { $("upload-note").textContent = `Copying: ${Math.floor(100 * e.loaded / e.total)}%`; };
   send.onerror = () => finish("The copy was cut off. Is the manager still running?");
-  send.onload = () => {
+  send.onload = async () => {
     if (send.status === 200) {
+      if (sound) {
+        $("upload-note").textContent = "Copying the sound";
+        try { await sendSound(JSON.parse(send.responseText).id, sound); } catch (problem) { alert(problem.message); }
+      }
       form.reset();
       $("file").dispatchEvent(new Event("change"));
       finish("Added. It is being checked now.");
@@ -223,7 +292,7 @@ $("new-form").addEventListener("submit", event => {
     }
   };
   uploading = true;
-  form.querySelector(".main").disabled = true;
+  buttons(true);
   send.send(file);
 });
 
@@ -237,6 +306,15 @@ $("add-laptop").addEventListener("click", async () => {
   $("join-password").textContent = join.password;
   $("join-key").textContent = join.key;
   $("join").showModal();
+});
+
+// ------------------------------------------------------------- phone alerts
+
+for (const name of ["on", "finished", "problem"])
+  $("alerts-" + name).addEventListener("change", e => act("alerts/settings", { [name]: e.target.checked }));
+$("alerts-test").addEventListener("click", () => {
+  $("alerts-note").textContent = "Sent. It should arrive within a few seconds.";
+  act("alerts/test");
 });
 
 refresh();

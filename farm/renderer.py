@@ -1,6 +1,9 @@
 """Keeps one Blender open on the laptop and asks it for frames."""
 import json
+import os
+import re
 import secrets
+import signal
 import socket
 import subprocess
 import time
@@ -16,7 +19,24 @@ class Stopped(Exception):
     """The render was called off: the owner is back, or the frame is no longer needed."""
 
 
-def _tie_to_us(process):
+UNITS = {"K": 1 / 1024, "M": 1, "G": 1024}
+
+
+def freeze(process, on):
+    """Hold a program exactly where it is, or let it go on. Nothing it did is lost."""
+    if process is None or process.poll() is not None:
+        return
+    if WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+        call = getattr(ctypes.WinDLL("ntdll"), "NtSuspendProcess" if on else "NtResumeProcess")
+        call.argtypes = [wintypes.HANDLE]
+        call(int(process._handle))
+    else:
+        os.kill(process.pid, signal.SIGSTOP if on else signal.SIGCONT)
+
+
+def tie_to_us(process):
     """Windows: make Blender close if the laptop app is closed or crashes."""
     import ctypes
     from ctypes import wintypes
@@ -73,7 +93,7 @@ class Renderer:
                     stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
                     cwd=str(folder), **quiet_process())
             if WINDOWS:
-                self.release = _tie_to_us(self.process)
+                self.release = tie_to_us(self.process)
             while self.link is None:
                 self._check()
                 try:
@@ -123,7 +143,7 @@ class Renderer:
         return json.loads(line)
 
     def render(self, frame):
-        """Returns (path of the picture, seconds it took)."""
+        """Returns (path of the picture, what is known about it)."""
         self._check()
         out = self.folder / "frame.png"
         began = time.monotonic()
@@ -134,7 +154,22 @@ class Renderer:
         answer = self._hear()
         if "failed" in answer:
             raise RenderFailed(answer["error"] + "\n" + self.last_words())
-        return out, time.monotonic() - began
+        return out, {"seconds": time.monotonic() - began, "look": answer.get("look"),
+                     "memory": round(answer.get("memory") or self.peak_memory())}
+
+    def peak_memory(self):
+        """Older Blenders only write the render memory to their log. In MB, 0 if unknown."""
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(max(0, os.path.getsize(self.log_path) - 65536))
+                tail = f.read().decode("utf-8", "replace")
+        except OSError:
+            return 0
+        found = re.findall(r"Mem:[\d.]+[KMG], Peak:([\d.]+)([KMG])", tail)
+        return max((float(n) * UNITS[u] for n, u in found), default=0)
+
+    def freeze(self, on):
+        freeze(self.process, on)
 
     def last_words(self):
         """The useful end of Blender's own log."""
