@@ -127,7 +127,7 @@ function jobView(job) {
         make("p", { className: "quiet" }, facts.join(" · ")),
         job.stuck && make("p", {}, job.stuck),
         shares && small(`Frames by laptop: ${shares}`),
-        job.need && small(`Memory for this scene: ${gigabytes(job.need)}`),
+        job.need > 500 && small(`Memory for this scene: ${gigabytes(job.need)}`),
         skipped.length && !job.stuck ? small("Not used: " + skipped.map(([n, why]) => `${n} (${why})`).join(", ")) : null,
         (job.sound || job.info.has_sound) && !preview
           ? small("Sound: " + [job.info.has_sound && "from the project", job.sound].filter(Boolean).join(" and ")) : null),

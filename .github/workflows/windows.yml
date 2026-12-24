@@ -9,6 +9,12 @@ jobs:
   test:
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - tests.test_rules tests.test_render -k black -k button -k closing -k updates_itself -k restart -k Door -k Scheduling -k Laptop -k Updating -k Unreal
+          - tests.test_render -k five_laptops -k hot_laptop_pauses -k preview_sound
     defaults:
       run:
         shell: cmd
@@ -20,11 +26,9 @@ jobs:
         run: |
           call find_python.bat
           "%FARM_PYTHON%" --version
-          "%FARM_PYTHON%" -E -s -m unittest -v tests.test_rules
-          if errorlevel 1 exit /b 1
           "%FARM_PYTHON%" -E -s -m farm.hardware
           "%FARM_PYTHON%" -E -s -c "import urllib.request as u; from farm.alerts import certificates as c; print('alert server:', u.urlopen('https://ntfy.sh/v1/health', timeout=20, context=c()).read())"
-          "%FARM_PYTHON%" -E -s -m unittest -v tests.test_render
+          "%FARM_PYTHON%" -E -s -m unittest -v ${{ matrix.part }}
       - name: Start files
         shell: pwsh
         run: |

@@ -578,6 +578,9 @@ class Farm:
             return "Every connected laptop failed on this job. Fix the cause, then press Try again."
         if not any(self.live[x]["usable"] for x in able):
             return "Waiting for a laptop to be free."
+        if all(self.should_wait(job, x) for x in able if self.live[x]["usable"] and not self.live[x]["task"]):
+            return "Waiting for a bigger laptop to try it first, because this scene looks heavy." if any(
+                self.live[x]["usable"] and not self.live[x]["task"] for x in able) else ""
         return ""
 
     def job_view(self, job, before):

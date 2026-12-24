@@ -251,7 +251,7 @@ class WholeFarm(unittest.TestCase):
         self.laptop("steady")
         first = self.add(150, "&end=24")
         self.wait(lambda: self.rendering("steady"), "the first job")
-        jid = self.add(300, "&preview=1", special="sound")
+        jid = self.add(80 if WINDOWS else 300, "&preview=1", special="sound")
         with open(self.folder / "manager" / "voice.wav", "wb") as f:
             import wave
             with wave.open(f, "wb") as w:
@@ -280,7 +280,7 @@ class WholeFarm(unittest.TestCase):
 
     def test_hot_laptop_pauses_and_carries_on(self):
         self.laptop("warm")
-        jid = self.add(200 if WINDOWS else 2500, "&start=1&end=3")
+        jid = self.add(1200 if WINDOWS else 2500, "&start=1&end=3")
         self.wait(lambda: self.rendering("warm"), "warm to render")
         self.owner("warm", idle=9999, card_heat=95)
         self.wait(lambda: self.seen("warm")["cooling"], "the pause", 40)

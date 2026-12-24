@@ -146,6 +146,9 @@ class Scheduling(unittest.TestCase):
         self.beat("small", card_memory=4096)
         self.beat("big", card_memory=12288)
         self.assertIsNone(self.take("small"))
+        self.assertEqual(self.farm.stuck(job), "")
+        self.farm.live["big"]["task"] = {"job": 99, "round": 1, "frames": [1]}
+        self.assertIn("bigger laptop", self.farm.stuck(job))
         self.assertEqual(self.take("big"), 1)
         self.finish(job, 1, "big", 10, memory=2000)     # the guess was too high
         self.assertEqual(self.take("small"), 2)
