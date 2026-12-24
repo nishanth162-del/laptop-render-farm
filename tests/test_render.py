@@ -150,7 +150,7 @@ class WholeFarm(unittest.TestCase):
         dropping = self.laptop("dropping")
         self.laptop("in-use", idle=3)
         self.wait(lambda: sum(x["online"] for x in self.state()["laptops"]) == 5, "five laptops", 120)
-        jid = self.add(400)
+        jid = self.add(80 if WINDOWS else 400)      # GitHub's Windows computers are slow
 
         frame = self.wait(lambda: self.rendering("dropping"), "dropping to render")
         dropping.kill()     # like holding the power button

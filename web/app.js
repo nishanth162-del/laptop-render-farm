@@ -74,8 +74,8 @@ function jobView(job) {
   if (job.left) facts.push(`about ${time(job.left)} left`);
   const shares = Object.entries(job.shares).sort((a, b) => b[1] - a[1]).map(([n, c]) => `${n} ${c}`).join(", ");
 
-  const buttons = make("div", { className: "row wide" });
-  if (job.state === "held") buttons.append(button("Render anyway", "start", "main"));
+  const buttons = make("div", { className: "row" });
+  if (job.state === "held") buttons.append(button("Render anyway", "start"));
   if (job.state === "paused") buttons.append(button("Continue", "resume", "main"));
   if (job.state === "queued") buttons.append(button("Pause", "pause"));
   if (job.state === "failed" || (job.state === "queued" && job.problem)) buttons.append(button("Try again", "retry", "main"));
@@ -88,19 +88,20 @@ function jobView(job) {
 
   const failed = Object.keys(job.failed);
   return make("article", { className: "panel job" },
-    make("div", {},
-      make("h3", {}, job.name),
-      make("p", { className: "quiet" }, facts.join(" · ")),
-      job.stuck && make("p", {}, job.stuck),
-      shares && make("p", { className: "quiet" }, make("small", {}, `Frames by laptop: ${shares}`))),
-    job.latest !== null && !job.video
-      ? make("img", { src: `/api/${base}frame/${job.latest}`, alt: `Frame ${job.latest}`, loading: "lazy" }) : null,
-    job.total ? make("progress", { className: "wide", max: job.total, value: job.done, "aria-label": "Frames finished" }) : null,
-    ...job.warnings.filter(() => job.state === "held").map(w => make("p", { className: "notice wide" }, w)),
-    job.error && make("p", { className: "bad wide" }, job.error),
-    failed.length ? make("p", { className: "bad wide" }, `Failed frames: ${failed.slice(0, 20).join(", ")}${failed.length > 20 ? "…" : ""}`) : null,
-    job.problem && make("p", { className: "notice wide" }, `Last problem: ${job.problem}`),
-    job.video && make("video", { className: "wide", src: `/api/${base}video`, controls: true, preload: "metadata" }),
+    make("div", { className: "top" },
+      make("div", {},
+        make("h3", {}, job.name),
+        make("p", { className: "quiet" }, facts.join(" · ")),
+        job.stuck && make("p", {}, job.stuck),
+        shares && make("p", { className: "quiet" }, make("small", {}, `Frames by laptop: ${shares}`))),
+      job.latest !== null && !job.video
+        ? make("img", { src: `/api/${base}frame/${job.latest}`, alt: `Frame ${job.latest}` }) : null),
+    job.total ? make("progress", { max: job.total, value: job.done, "aria-label": "Frames finished" }) : null,
+    ...job.warnings.filter(() => job.state === "held").map(w => make("p", { className: "notice" }, w)),
+    job.error && make("p", { className: "bad" }, job.error),
+    failed.length ? make("p", { className: "bad" }, `Failed frames: ${failed.slice(0, 20).join(", ")}${failed.length > 20 ? "…" : ""}`) : null,
+    job.problem && make("p", { className: "notice" }, `Last problem: ${job.problem}`),
+    job.video && make("video", { src: `/api/${base}video`, controls: true, preload: "metadata" }),
     buttons);
 }
 
