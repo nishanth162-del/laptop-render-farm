@@ -17,7 +17,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from farm import addon, client, common, ed25519, hardware, idle, jobs, looks, manager, unreal, update, worker  # noqa: E402
+from farm import (addon, client, common, ed25519, hardware, idle, jobs, looks, manager, network, outbox,  # noqa: E402
+                  unreal, update, worker)
 
 GPU, CPU = {"kind": "OPTIX", "names": ["Card"]}, {"kind": "CPU", "names": []}
 
@@ -48,7 +49,7 @@ class Scheduling(unittest.TestCase):
 
     def beat(self, lid, task=None, card=GPU, blenders=("5.0",), usable=True, **more):
         if task:
-            task = {"job": task[0], "round": 1, "frames": [task[1]]}
+            task = {"job": task[0], "round": 1, "frames": list(task[1:])}
         return self.farm.heard({"id": lid, "name": lid, "system": "x", "blenders": list(blenders),
                                 "card": card, "usable": usable, "why": "", "task": task, "phase": "", **more})
 
@@ -392,6 +393,68 @@ class Scheduling(unittest.TestCase):
         self.beat("a", card=CPU)
         self.assertEqual(self.take("a"), 1)
 
+    # ---- over the internet
+
+    def far_job(self, last=100, **more):
+        job = self.job(last, **more)
+        self.beat("far", far=True)
+        self.assertEqual(self.farm.take("far")["frames"], [1])      # its pace is not known yet
+        self.finish(job, 1, "far", 60)
+        return job
+
+    def test_far_laptop_works_ahead(self):
+        job = self.far_job()
+        self.assertEqual(self.farm.take("far")["frames"], list(range(2, 62)))       # an hour, alone
+        self.farm.returned(job["id"], list(range(2, 62)), "far", None)
+        self.beat("near")
+        self.finish(job, self.take("near"), "near", 60)
+        self.assertEqual(len(self.farm.take("far")["frames"]), 5)                   # five minutes, together
+        self.assertEqual(len(self.farm.take("near")["frames"]), 1)
+
+    def test_offline_for_a_while(self):
+        """Frames rendered while offline are not given to anyone again."""
+        job = self.far_job()
+        self.farm.take("far")
+        self.now += jobs.AWAY_FAR - 1
+        self.farm.tick()
+        self.assertIn("far", self.farm.live)
+        self.now += 600
+        self.farm.tick()
+        self.assertEqual(self.farm.loans, {})
+        self.beat("near")
+        done = [{"job": job["id"], "round": 1, "frames": [n]} for n in range(2, 12)]
+        self.beat("far", [job["id"], *range(12, 62)], far=True, sending=done)
+        self.assertEqual(self.take("near"), 62)
+        for _ in range(8):      # they stay reserved while they are being sent
+            self.now += 3
+            self.beat("near", [job["id"], 62])
+            self.beat("far", [job["id"], *range(12, 62)], far=True, sending=done)
+            self.farm.tick()
+        self.assertIn((job["id"], 5, "far"), self.farm.loans)
+        self.assertTrue(self.finish(job, 5, "far", 60))
+
+    def test_work_ahead_is_handed_in_for_something_pressing(self):
+        job = self.far_job()
+        self.farm.take("far")
+        task = [job["id"], *range(2, 62)]
+        self.assertEqual(self.beat("far", task, far=True)["skip"], [])
+        self.job(5, urgent=True)
+        self.assertEqual(self.beat("far", task, far=True)["skip"], list(range(3, 62)))
+        self.assertEqual({x[1] for x in self.farm.loans}, {2})
+        job["state"] = "paused"
+        news = self.beat("far", [job["id"], 2, 3], far=True)
+        self.assertEqual((news["drop"], news["skip"]), (False, [3]))
+
+    def test_idle_laptop_takes_over_from_the_end(self):
+        job = self.far_job(20)
+        self.farm.take("far")
+        self.beat("near", speed=1.0)
+        self.farm.laptops["far"]["speed"] = 1.0
+        self.assertEqual(self.take("near"), 20)         # the one that would come last
+        self.finish(job, 20, "near", 60)
+        news = self.beat("far", [job["id"], *range(2, 21)], far=True)
+        self.assertEqual((news["drop"], news["skip"]), (False, [20]))
+
     # ---- Unreal
 
     def test_unreal_frames_go_out_in_runs(self):
@@ -412,7 +475,9 @@ class Laptop(unittest.TestCase):
     """When the laptop app may use the laptop."""
 
     def setUp(self):
-        self.w = worker.Worker(Path("."), None, "x", "x", {"5.0": ""}, CPU)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.w = worker.Worker(Path(temp.name), None, "x", "x", {"5.0": ""}, CPU)
         self.now = {"idle_seconds": 0, "on_battery": False, "full_screen": False}
         for name in self.now:
             patch = mock.patch.object(idle, name, lambda name=name: self.now[name])
@@ -736,6 +801,113 @@ class Door(unittest.TestCase):
             self.assertEqual(job["frames"]["1"]["state"], "todo")
         picture.write_bytes(good)
         self.assertTrue(self.client().call("POST", path, file=picture)["used"])
+
+    def test_who_may_connect(self):
+        with mock.patch.object(network, "apps", lambda: [{"app": "Tailscale", "address": "100.101.1.1"}]):
+            self.boss.ask_apps()
+            for source, local, good in (
+                    ("127.0.0.1", "127.0.0.1", True), ("192.168.1.7", "192.168.1.5", True),
+                    ("100.90.2.2", "100.101.1.1", True),        # through Tailscale
+                    ("100.90.2.2", "100.70.3.3", False),        # a phone network that uses the same range
+                    ("8.8.8.8", "192.168.1.5", False), ("8.8.8.8", "100.101.1.1", False)):
+                self.assertEqual(self.boss.allowed(source, local), good, source)
+            invitation = self.boss.invitation()
+            self.assertEqual(invitation["others"], [f"100.101.1.1:{self.port}"])
+
+    def test_reading_the_private_address(self):
+        for output, address in (("100.101.102.103\nfd7a:115c:a1e0::1\n", "100.101.102.103"),
+                                ("100.119.62.6/16\n", "100.119.62.6"), ("", None),
+                                ("NeedsLogin 1.90.4.8\n", None), ("8.8.8.8", None)):
+            with mock.patch.object(network, "_run", lambda *a: output), \
+                    mock.patch.object(network.shutil, "which", lambda x: x if x == "tailscale" else None), \
+                    mock.patch.dict(os.environ):
+                os.environ.pop("FARM_PRIVATE_ADDRESS", None)
+                found = [x for x in network.apps() if x["app"] == "Tailscale"]
+            self.assertEqual(found, [{"app": "Tailscale", "address": address}])
+
+    def test_other_addresses_are_tried(self):
+        c = client.Client("127.0.0.1:1", self.boss.config["key"], self.boss.config["farm"],
+                          [f"127.0.0.1:{self.port}"])
+        self.assertTrue(c.reach())
+        self.assertEqual(c.port, self.port)
+
+    def bad_line(self, cut):
+        """A connection that breaks again and again: every `cut`-th answer or request is lost."""
+        count, real = [0], client.http.client.HTTPConnection
+
+        class Line(real):
+            def request(self, *args, **more):
+                count[0] += 1
+                if count[0] % cut == 0:
+                    raise OSError("the line dropped")
+                super().request(*args, **more)
+
+            def getresponse(self):
+                answer = super().getresponse()
+                if count[0] % cut == cut - 1:       # it arrived, but the answer did not
+                    raise OSError("the line dropped")
+                return answer
+
+        return mock.patch.object(client.http.client, "HTTPConnection", Line), count
+
+    def test_large_files_go_on_after_a_break(self):
+        content = os.urandom(23 << 20)
+        big = self.boss.folder / "big.bin"
+        big.write_bytes(content)
+        job = self.boss.farm.add("film", "film.blend", len(content), common.sha256(content), "5.0", {})
+        self.boss.farm.dir(job).mkdir(parents=True)
+        shutil.copy(big, self.boss.farm.dir(job) / "package")
+        c, target = self.client(), self.boss.folder / "copy.bin"
+        broken, count = self.bad_line(4)
+        with broken, mock.patch.object(client.time, "sleep", lambda s: None), \
+                mock.patch.object(client.time, "monotonic", iter(range(0, 10 ** 6, 40)).__next__):
+            c.download("/api/w/project/1", target, len(content), job["sha"], lambda: True)
+            self.assertEqual(target.read_bytes(), content)
+            down = count[0]
+            path = "/api/w/submit?name=x.blend&once=abc"
+            for _ in range(2):      # nonsense content is refused, but only after every byte arrived
+                with self.assertRaisesRegex(client.Refused, "not a Blender project"):
+                    c.persist(lambda: c.upload(path, big))
+        self.assertLess(down, 24)
+        self.assertEqual(list((self.boss.folder / "incoming").iterdir()), [])
+
+    def test_repeated_request_adds_one_job(self):
+        cookie = self.cookie()
+        name = "ab" * 16
+        for at, part in ((0, b"BLEN"), (0, b"BLEN"), (4, b"DER-v500")):
+            raw = self.web("POST", f"/api/piece/{name}?at={at}", part, cookie)[1]
+        self.assertEqual(json.loads(raw)["have"], 12)
+        ask = f"/api/jobs?name=x.blend&upload={name}&once={name}"
+        first, second = (self.web("POST", ask, b"", cookie)[1] for _ in range(2))
+        self.assertEqual((first, len(self.boss.farm.jobs)), (second, 1))
+        self.assertEqual((self.boss.farm.dir(self.boss.farm.jobs[1]) / "package").read_bytes(), b"BLENDER-v500")
+        self.assertEqual(self.web("POST", f"/api/piece/{name}?at=0", b"x")[0].status, 403)
+        self.assertEqual(self.web("POST", "/api/piece/..%2Fconfig.json?at=0", b"x", cookie)[0].status, 404)
+
+    def test_outbox_survives_a_restart(self):
+        job = self.boss.farm.add("film", "film.blend", 1, "0" * 64, "5.0", {})
+        self.boss.farm.checked(job, {"start": 1, "end": 3, "step": 1})
+        part = b"IDATx"
+        good = (b"\x89PNG\r\n\x1a\n\0\0\0\x01" + part + zlib.crc32(part).to_bytes(4, "big")
+                + b"\0\0\0\0IEND" + zlib.crc32(b"IEND").to_bytes(4, "big"))
+        report = {"seconds": 1.0, "memory": 0, "look": None}
+        lost = client.Client("127.0.0.1:1", self.boss.config["key"])
+        box = outbox.Outbox(self.boss.folder / "box", lost, "lap")
+        for n in (1, 2, 3):
+            picture = self.boss.folder / "frame.png"
+            picture.write_bytes(good if n != 2 else b"broken")
+            box.put(1, 1, n, picture, report)
+        again = outbox.Outbox(self.boss.folder / "box", self.client(), "lap")
+        self.assertEqual([x["frames"] for x in again.waiting()], [[1], [2], [3]])
+        stop = threading.Event()
+        threading.Thread(target=again.loop, args=(stop, lambda: True), daemon=True).start()
+        for _ in range(60):
+            if not again.items:
+                break
+            time.sleep(0.1)
+        stop.set()
+        self.assertEqual([f["state"] for f in job["frames"].values()], ["done", "todo", "done"])
+        self.assertEqual(list((self.boss.folder / "box").iterdir()), [])
 
     def test_unreal_uploads_are_checked(self):
         cookie = self.cookie()

@@ -14,7 +14,7 @@ jobs:
       matrix:
         part:
           - tests.test_rules tests.test_render -k black -k button -k closing -k updates_itself -k restart -k Door -k Scheduling -k Laptop -k Updating -k Unreal
-          - tests.test_render -k five_laptops -k hot_laptop_pauses -k preview_sound
+          - tests.test_render -k other_internet -k five_laptops -k hot_laptop_pauses -k preview_sound
     defaults:
       run:
         shell: cmd
@@ -47,3 +47,13 @@ jobs:
           cmd /c "Start-With-Windows.bat < nul"
           if (Test-Path $link) { exit 1 }
           if (-not $ok) { exit 1 }
+      - name: Tailscale and the firewall
+        if: contains(matrix.part, 'test_rules')
+        shell: cmd
+        run: |
+          choco install tailscale --yes --no-progress > nul
+          call find_python.bat
+          "%FARM_PYTHON%" -E -s -c "from farm import network; a = network.apps(); print(a); assert a == [{'app': 'Tailscale', 'address': None}]"
+          if errorlevel 1 exit /b 1
+          call Fix-Firewall.bat < nul
+          netsh advfirewall firewall show rule name="Laptop Render Farm" | findstr /c:"100.64.0.0/10" || exit /b 1

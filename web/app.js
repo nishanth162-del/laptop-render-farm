@@ -73,10 +73,42 @@ const STATES = {
   joining: "Joining the frames into a video", done: "Finished", failed: "Some frames failed", broken: "Cannot render",
 };
 
-async function sendSound(job, file) {
-  const answer = await fetch(`/api/jobs/${job}/sound?name=${encodeURIComponent(file.name)}`,
-    { method: "POST", headers: { "X-Farm": "1" }, body: file });
-  if (!answer.ok) throw new Error((await answer.json()).error);
+// Sends a file in pieces. When the connection drops, it waits and goes on where it was.
+async function sendFile(file, note) {
+  const name = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("");
+  const size = 4 * 1024 * 1024;
+  let have = 0, tries = 0;
+  if (!file.size) throw new Error("The file is empty.");
+  while (have < file.size) {
+    note(`Copying ${file.name}: ${Math.floor(100 * have / file.size)}%`);
+    const result = await persist(() => post(`piece/${name}?at=${have}`, file.slice(have, have + size)), note);
+    if (result.have === have && ++tries > 20) throw new Error("The copy did not go on. Please try again.");
+    have = result.have;
+  }
+  return name;
+}
+
+async function post(path, body) {
+  const answer = await fetch("/api/" + path, { method: "POST", headers: { "X-Farm": "1" }, body });
+  const result = await answer.json();
+  if (!answer.ok && answer.status !== 409) throw Object.assign(new Error(result.error), { said: true });
+  return answer.ok ? result : Promise.reject(new Error(result.error));
+}
+
+// Tries again after a dropped connection, but not after a clear no from the manager.
+async function persist(step, note) {
+  for (let wait = 1; ; wait = Math.min(30, wait * 2)) {
+    try { return await step(); } catch (problem) {
+      if (problem.said) throw problem;
+      note("The connection dropped. Trying again.");
+      await new Promise(done => setTimeout(done, wait * 1000));
+    }
+  }
+}
+
+async function sendSound(job, file, note = () => {}) {
+  const name = await sendFile(file, note);
+  await post(`jobs/${job}/sound?name=${encodeURIComponent(file.name)}&upload=${name}`);
 }
 
 function soundButton(job) {
@@ -163,6 +195,8 @@ function laptopView(laptop) {
     laptop.speed ? (laptop.speed < 1.05 ? "Speed 1 (the slowest)" : `Speed ${laptop.speed.toFixed(1)} times the slowest`) : "",
     laptop.unreal && laptop.unreal.length ? `Unreal ${laptop.unreal.join(", ")}` : "",
     `Blender ${laptop.blenders.join(", ")}`, laptop.system].filter(Boolean);
+  if (laptop.far) about.push("on another internet connection");
+  if (laptop.sending) status += `. ${frames(laptop.sending)} on the way here`;
   const heat = [["Graphics card", laptop.heat.card], ["Processor", laptop.heat.processor]].filter(x => x[1]);
   if (heat.length) about.push(heat.map(([n, t]) => `${n} ${t} °C`).join(", "));
   if (laptop.frames) about.push(`${frames(laptop.frames)}, ${time(laptop.seconds / laptop.frames)} each`);
@@ -268,45 +302,43 @@ $("new-form").addEventListener("submit", event => {
   const names = ["start", "end", "percent", "samples", "blender"].concat(unreal ? ["map", "sequence", "width", "height", "fps"] : []);
   for (const name of names) if (form.elements[name].value) query.set(name, form.elements[name].value);
   if (form.elements.scripts.checked) query.set("scripts", "1");
-  const send = new XMLHttpRequest();
+  const note = text => { $("upload-note").textContent = text; };
   const buttons = off => form.querySelectorAll("button").forEach(b => { b.disabled = off; });
-  const finish = text => { uploading = false; buttons(false); $("upload-note").textContent = text; };
-  send.open("POST", "/api/jobs?" + query);
-  send.setRequestHeader("X-Farm", "1");
-  send.upload.onprogress = e => { $("upload-note").textContent = `Copying: ${Math.floor(100 * e.loaded / e.total)}%`; };
-  send.onerror = () => finish("The copy was cut off. Is the manager still running?");
-  send.onload = async () => {
-    if (send.status === 200) {
-      if (sound) {
-        $("upload-note").textContent = "Copying the sound";
-        try { await sendSound(JSON.parse(send.responseText).id, sound); } catch (problem) { alert(problem.message); }
-      }
-      form.reset();
-      $("file").dispatchEvent(new Event("change"));
-      finish("Added. It is being checked now.");
-      refresh();
-    } else {
-      let text = "That did not work.";
-      try { text = JSON.parse(send.responseText).error; } catch { /* keep the plain text */ }
-      finish(text);
-    }
-  };
   uploading = true;
   buttons(true);
-  send.send(file);
+  (async () => {
+    const name = await sendFile(file, note);
+    query.set("upload", name);
+    query.set("once", name);        // asking twice must not add it twice
+    const job = await persist(() => post("jobs?" + query), note);
+    if (sound) await sendSound(job.id, sound, note);
+    form.reset();
+    $("file").dispatchEvent(new Event("change"));
+    note("Added. It is being checked now.");
+    refresh();
+  })().catch(problem => note(problem.message || "That did not work.")).finally(() => { uploading = false; buttons(false); });
 });
 
 // ------------------------------------------------------------- add a laptop
 
-$("add-laptop").addEventListener("click", async () => {
-  const join = await ask("join");
+async function showJoin() {
+  const join = await ask("join"), far = $("join-far").checked;
+  const ready = join.apps.find(a => a.address);
+  $("join-setup").hidden = !far;
+  $("join-ready").textContent = ready ? `This computer is connected with ${ready.app}. Do the same on the other laptop.`
+    : join.apps.length ? `${join.apps[0].app} is installed on this computer, but not connected. Open it and sign in.`
+      : "This computer has neither of them yet.";
+  $("join-ready").className = ready ? "" : "notice";
+  const address = far ? (ready ? `${ready.address}:${join.port}` : "") : join.address;
   $("join-blender").textContent = state.blenders.join(" or ");
-  $("join-url").textContent = "http://" + join.address;
-  $("join-address").textContent = join.address;
+  $("join-url").textContent = address ? "http://" + address : "the address that appears here once this computer is connected";
+  $("join-address").textContent = address || join.address;
   $("join-password").textContent = join.password;
   $("join-key").textContent = join.key;
-  $("join").showModal();
-});
+}
+$("join-form").addEventListener("change", showJoin);
+$("add-laptop").addEventListener("click", async () => { await showJoin(); $("join").showModal(); });
+setInterval(() => { if ($("join").open) showJoin().catch(() => {}); }, 5000);
 
 // ------------------------------------------------------------- phone alerts
 

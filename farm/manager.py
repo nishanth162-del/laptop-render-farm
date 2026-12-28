@@ -20,13 +20,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import addon, ed25519, idle, looks, unreal, update
+from . import addon, ed25519, idle, looks, network, unreal, update
 from .alerts import Alerts
 from .common import (DEFAULT_PORT, PROTOCOL, ROOT, WINDOWS, blender_command, clean_code, find_blenders, is_zip,
                      lan_ip, log, make_code, newest, quiet_process, read_json, replace, sha256,
                      sha256_file, sign, signature_ok, unpack_project, write_json)
 from .jobs import Farm
 
+MAX_PIECE = 16 << 20
 MAX_FRAME = 512 << 20           # a single picture larger than this is a mistake
 SOUNDS = (".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac")
 WORKER_FILES = ["run.py", "Start-Laptop.bat", "Start-With-Windows.bat", "find_python.bat",
@@ -59,6 +60,11 @@ class Manager:
         self.sessions = {}      # cookie -> was it opened on this computer?
         self.tickets = set()    # one-time links printed at the start
         self.nonces = {}
+        self.apps = network.apps()      # private network apps, for laptops elsewhere
+        self.asked_apps = time.monotonic()
+        self.lane = {}          # one lock for each file that is arriving in pieces
+        self.taken = {}         # projects that arrived, so that a repeated request adds none twice
+        (folder / "incoming").mkdir(exist_ok=True)
         self.wrong = []         # times of wrong passwords
         self.guard = threading.Lock()
         self.chores = queue.Queue()
@@ -67,6 +73,40 @@ class Manager:
                 self.chores.put(("check", job))
             elif job["state"] == "joining":
                 self.chores.put(("join", job))
+
+    # ------------------------------------------------------------- the network
+
+    def private(self):
+        """This computer's addresses that work from another internet connection."""
+        return [x["address"] for x in self.apps if x["address"]]
+
+    def ask_apps(self):
+        self.asked_apps = time.monotonic()
+        self.apps = network.apps()
+
+    def allowed(self, source, local):
+        """The home network, and our own private network. Never the open internet."""
+        source = ipaddress.ip_address(source)
+        if source.is_private or source.is_loopback:
+            return True
+        # Phone networks use the same range as Tailscale, so it must have come in through
+        # the app: only then did it arrive at the address that the app gave us.
+        if source in network.SHARED:
+            if local not in self.private() and time.monotonic() - self.asked_apps > 5:
+                self.ask_apps()
+            return local in self.private()
+        return False
+
+    def addresses(self):
+        if os.environ.get("FARM_ADDRESSES"):        # for tests
+            return os.environ["FARM_ADDRESSES"].split(",")
+        return [f"{x}:{self.port}" for x in [lan_ip(), *self.private()]]
+
+    def network_loop(self):
+        """Tailscale may be installed or signed in to while we run."""
+        while True:
+            time.sleep(15 if not self.private() else 120)
+            self.ask_apps()
 
     def write_config(self):
         write_json(self.folder / "config.json", self.config)
@@ -237,7 +277,7 @@ class Manager:
         self.chores.put(("check", job))
         return job
 
-    def laptop_app(self, address):
+    def laptop_app(self):
         """The download for a new laptop, with the join code already inside."""
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
@@ -246,12 +286,13 @@ class Manager:
                 item.compress_type = zipfile.ZIP_DEFLATED
                 item.external_attr = (0o755 if name.endswith(".sh") else 0o644) << 16
                 z.writestr(item, (ROOT / name).read_bytes())
-            z.writestr("laptop-render-farm/join.json", json.dumps(self.invitation(address)))
+            z.writestr("laptop-render-farm/join.json", json.dumps(self.invitation()))
             z.writestr("laptop-render-farm/update/state.json", json.dumps({"number": self.config["app"]["number"]}))
         return out.getvalue()
 
-    def invitation(self, address):
-        return {"manager": address, "key": self.config["key"], "farm": self.config["farm"],
+    def invitation(self):
+        first, *others = self.addresses()
+        return {"manager": first, "others": others, "key": self.config["key"], "farm": self.config["farm"],
                 "maker": self.maker()}
 
     def maker(self):
@@ -286,9 +327,7 @@ class Handler(BaseHTTPRequestHandler):
         self.nonce = None
         self.body_read = False
         try:
-            # Home network only, even if a router is set to let the internet in.
-            source = ipaddress.ip_address(self.client_address[0])
-            if not (source.is_private or source.is_loopback):
+            if not self.boss.allowed(self.client_address[0], self.connection.getsockname()[0]):
                 self.close_connection = True
                 return
             url = urlsplit(self.path)
@@ -363,16 +402,21 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem("That was not understood.")
         return data
 
+    def room_for(self, size):
+        if shutil.disk_usage(self.boss.folder).free < size * 3 + (1 << 30):
+            raise Problem("The manager's disk is nearly full.", 507)
+
     def file_body(self, limit=None):
-        """Stream the body to a temporary file. Returns (path, sha256)."""
+        """The file that came with this request, or before it in pieces. Returns (path, sha256)."""
         import hashlib
+        if "upload" in self.query:
+            return self.whole(self.query["upload"], limit)
         size = self.length()
         if not size:
             raise Problem("The file is empty.")
         if limit and size > limit:
             raise Problem("The file is too large.", 413)
-        if shutil.disk_usage(self.boss.folder).free < size * 3 + (1 << 30):
-            raise Problem("The manager's disk is nearly full.", 507)
+        self.room_for(size)
         self.body_read = True
         digest = hashlib.sha256()
         fd, path = tempfile.mkstemp(dir=self.boss.folder, prefix="upload-")
@@ -385,10 +429,57 @@ class Handler(BaseHTTPRequestHandler):
                     f.write(block)
                     digest.update(block)
                     size -= len(block)
+            if self.nonce and digest.hexdigest() != self.headers.get("X-Body"):
+                raise Problem("The file arrived damaged.")
         except BaseException:
             os.unlink(path)
             raise
         return path, digest.hexdigest()
+
+    # ---- large files, in pieces
+
+    def incoming(self, name):
+        """Where the pieces of a file collect. Laptops name it by its fingerprint, the web
+        page by a random number."""
+        if not re.fullmatch(r"[0-9a-f]{64}" if self.nonce else r"[0-9a-f]{32}", name):
+            raise Problem("Not found.", 404)
+        return self.boss.folder / "incoming" / name
+
+    def piece(self, name):
+        """Add the next piece. The answer says how much is here, so the sender can go on from there."""
+        place, size, at = self.incoming(name), self.length(), self.query.get("at", "")
+        if size > MAX_PIECE or not at.isdigit():
+            raise Problem("That piece is not right.", 413)
+        self.room_for(size)
+        self.body_read = True
+        raw = self.rfile.read(size)
+        if len(raw) != size or self.nonce and sha256(raw) != self.headers.get("X-Body"):
+            raise Problem("The piece arrived damaged.", 409)
+        with self.boss.guard:
+            lane = self.boss.lane.setdefault(name, threading.Lock())
+        with lane:
+            have = place.stat().st_size if place.exists() else 0
+            if have == int(at):
+                with open(place, "ab") as f:
+                    f.write(raw)
+                have += size
+        self.reply({"have": have})
+
+    def whole(self, name, limit):
+        place = self.incoming(name)
+        if not place.exists():
+            raise Problem("The upload was not found. Please send it again.", 410)
+        if limit and place.stat().st_size > limit:
+            place.unlink()
+            raise Problem("The file is too large.", 413)
+        fd, path = tempfile.mkstemp(dir=self.boss.folder, prefix="upload-")
+        os.close(fd)
+        replace(place, path)
+        digest = sha256_file(path)
+        if self.nonce and digest != name:
+            os.unlink(path)
+            raise Problem("The file arrived damaged. Please send it again.", 409)
+        return path, digest
 
     def send_file(self, path, kind, digest=None, download=None):
         size = path.stat().st_size
@@ -437,16 +528,29 @@ class Handler(BaseHTTPRequestHandler):
         what = steps[0] if steps else ""
         if method == "GET" and what == "hello":
             return self.reply({"farm": self.boss.config["farm"], "protocol": PROTOCOL,
-                               "maker": self.boss.maker(), "version": self.boss.config["app"]["number"]})
+                               "maker": self.boss.maker(), "version": self.boss.config["app"]["number"],
+                               "addresses": self.boss.addresses()})
+        if what == "incoming" and method == "GET" and len(steps) == 2:
+            place = self.incoming(steps[1])
+            return self.reply({"have": place.stat().st_size if place.exists() else 0})
+        if what == "piece" and method == "POST" and len(steps) == 2:
+            return self.piece(steps[1])
         if method == "GET" and what == "update":
             c = self.boss.config
             return self.reply(update.pack(bytes.fromhex(c["maker"]), c["farm"], c["app"]["number"]))
         if method == "GET" and what == "project" and len(steps) == 2:
             job = self.job(steps[1])
-            return self.send_file(self.farm.dir(job) / "package", "application/octet-stream", job["sha"])
+            package = self.farm.dir(job) / "package"
+            if "from" in self.query:
+                with open(package, "rb") as f:
+                    f.seek(int(self.query["from"]))
+                    return self.reply(f.read(min(int(self.query["size"]), MAX_PIECE)), kind="application/octet-stream")
+            return self.send_file(package, "application/octet-stream", job["sha"])
         if method == "POST" and what == "beat":
-            return self.reply({**self.farm.heard(self.json_body()),
-                               "version": self.boss.config["app"]["number"]})
+            news = self.json_body()
+            news["far"] = self.connection.getsockname()[0] in self.boss.private()
+            return self.reply({**self.farm.heard(news), "version": self.boss.config["app"]["number"],
+                               "addresses": self.boss.addresses()})
         if method == "POST" and what == "take":
             return self.reply(self.farm.take(self.json_body()["id"]) or {})
         if method == "POST" and what == "return":
@@ -463,12 +567,12 @@ class Handler(BaseHTTPRequestHandler):
         raise Problem("Not found.", 404)
 
     def picture(self, jid, frame):
-        path, sha = self.file_body(MAX_FRAME)
+        path, _ = self.file_body(MAX_FRAME)
         try:
             job = self.farm.jobs.get(int(jid))
             if not job or frame not in job["frames"]:
                 return self.reply({"used": False})      # deleted meanwhile
-            if sha != self.headers.get("X-Body") or not whole_png(path):
+            if not whole_png(path):
                 raise Problem("The picture arrived damaged.")
             look = self.query.get("look")
             report = {"round": int(self.query["round"]), "seconds": float(self.query["seconds"]),
@@ -542,15 +646,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem("That password is not right. It is shown in the manager's window.", 403)
         self.reply({}, extra=[self.new_session()])
 
-    def address(self):
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
-        try:
-            if ipaddress.ip_address(host).is_loopback:
-                host = lan_ip()
-        except ValueError:
-            host = lan_ip()
-        return f"{host}:{self.boss.port}"
-
     def look(self, steps, local):
         if steps == ["state"]:
             return self.reply({**self.farm.picture_of_everything(), "local": bool(local and self.here()),
@@ -559,13 +654,14 @@ class Handler(BaseHTTPRequestHandler):
                                "unreal": sorted({v for x in self.farm.laptops.values() for v in x.get("unreal", [])})})
         if steps == ["join"]:
             key = self.boss.config["key"]
-            return self.reply({"address": self.address(), "password": self.boss.config["password"],
+            return self.reply({"address": f"{lan_ip()}:{self.boss.port}", "port": self.boss.port,
+                               "apps": self.boss.apps, "password": self.boss.config["password"],
                                "key": "-".join(key[i:i + 4] for i in range(0, len(key), 4))})
         if steps == ["laptop-app.zip"]:
-            return self.reply(self.boss.laptop_app(self.address()), kind="application/zip", extra=[
+            return self.reply(self.boss.laptop_app(), kind="application/zip", extra=[
                 ("Content-Disposition", 'attachment; filename="laptop-render-farm.zip"')])
         if steps == ["blender-addon.zip"]:
-            return self.reply(addon.pack(self.boss.invitation(self.address())), kind="application/zip", extra=[
+            return self.reply(addon.pack(self.boss.invitation()), kind="application/zip", extra=[
                 ("Content-Disposition", 'attachment; filename="render-farm-blender-addon.zip"')])
         if len(steps) >= 3 and steps[0] == "jobs":
             job = self.job(steps[1])
@@ -594,7 +690,19 @@ class Handler(BaseHTTPRequestHandler):
         return int(text)
 
     def submit(self, local):
-        """A new project, from the web page or from the button inside Blender."""
+        """A new project, from the web page or from the button inside Blender. A request that
+        is repeated because its answer got lost gets the same answer again."""
+        once = self.query.get("once", "")[:64]
+        if not once:
+            return self.reply({"id": self.take_project(local)})
+        with self.boss.guard:
+            lane = self.boss.lane.setdefault(once, threading.Lock())
+        with lane:
+            if once not in self.boss.taken:
+                self.boss.taken[once] = self.take_project(local)
+        self.reply({"id": self.boss.taken[once]})
+
+    def take_project(self, local):
         kind = "unreal" if self.query.get("kind") == "unreal" else "blender"
         wishes = {"start": self.number("start", 0, 1048574), "end": self.number("end", 0, 1048574),
                   "percent": self.number("percent", 1, 400), "samples": self.number("samples", 1, 100000)}
@@ -611,14 +719,12 @@ class Handler(BaseHTTPRequestHandler):
             wishes["allow_scripts"] = True
         path, sha = self.file_body()
         try:
-            if self.nonce and sha != self.headers.get("X-Body"):
-                raise Problem("The project arrived damaged.")
             job = self.boss.new_job(self.query.get("name", "project.blend"), path, sha,
                                     self.query.get("blender") or newest(self.boss.blenders), wishes,
                                     self.query.get("urgent") == "1", kind)
         finally:
             Path(path).unlink(missing_ok=True)
-        self.reply({"id": job["id"]})
+        return job["id"]
 
     def sound(self, job):
         """Lay a voiceover or music under the video."""
@@ -650,6 +756,8 @@ class Handler(BaseHTTPRequestHandler):
     def act(self, steps, local):
         if steps == ["jobs"]:
             return self.submit(local)
+        if len(steps) == 2 and steps[0] == "piece":
+            return self.piece(steps[1])
         if len(steps) == 3 and steps[0] == "jobs" and steps[2] == "sound":
             return self.sound(self.job(steps[1]))
         data = self.json_body()
@@ -734,6 +842,15 @@ class Server(ThreadingHTTPServer):
         pass
 
 
+def elsewhere(manager):
+    if manager.private():
+        app = next(x["app"] for x in manager.apps if x["address"])
+        return f"http://{manager.private()[0]}:{manager.port} (needs {app} on the other laptop too)"
+    if manager.apps:
+        return f"{manager.apps[0]['app']} is installed here, but not connected. Open it and sign in."
+    return "press 'Add a laptop' on the web page to see how"
+
+
 def main():
     parser = argparse.ArgumentParser(description="Share renders between laptops.")
     parser.add_argument("--folder", type=Path, default=Path.home() / "LaptopRenderFarm",
@@ -754,8 +871,11 @@ def main():
     folder.mkdir(parents=True, exist_ok=True)
     for left_over in folder.glob("upload-*"):
         left_over.unlink()
+    for left_over in (folder / "incoming").glob("*"):       # half files may still be completed
+        if time.time() - left_over.stat().st_mtime > 7 * 86400:
+            left_over.unlink()
     manager = server.manager = Manager(folder, args.port, blenders)
-    for job in (manager.chores_loop, manager.clock_loop, manager.answer_lost_laptops):
+    for job in (manager.network_loop, manager.chores_loop, manager.clock_loop, manager.answer_lost_laptops):
         threading.Thread(target=job, daemon=True).start()
 
     ticket = secrets.token_urlsafe(16)
@@ -764,7 +884,8 @@ def main():
   Laptop Render Farm is running. Leave this window open.
 
   On this computer:       http://localhost:{args.port}
-  From another laptop:    http://{lan_ip()}:{args.port}
+  On the same Wi-Fi:      http://{lan_ip()}:{args.port}
+  From anywhere else:     {elsewhere(manager)}
   Password:               {manager.config['password']}
 
   Blender {', '.join(sorted(blenders))}. Frames and videos are kept in {folder}

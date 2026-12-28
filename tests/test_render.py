@@ -64,9 +64,9 @@ class WholeFarm(unittest.TestCase):
         self.running.append(process)
         return process
 
-    def start_manager(self, root=ROOT):
+    def start_manager(self, root=ROOT, **env):
         self.manager = self.launch("manager", "--port", self.port, "--no-browser",
-                                   "--folder", self.folder / "manager", name="manager", root=root)
+                                   "--folder", self.folder / "manager", name="manager", root=root, **env)
         self.wait(lambda: self.ask("GET", "/")[0] == 200, "the manager to start", 120)
         self.config = read_json(self.folder / "manager/config.json")
         link = http.client.HTTPConnection("127.0.0.1", self.port)
@@ -95,11 +95,11 @@ class WholeFarm(unittest.TestCase):
         temp.write_text(json.dumps(now))
         os.replace(temp, self.folder / f"{name}.json")
 
-    def laptop(self, name, idle=9999, measure=False, **more):
+    def laptop(self, name, idle=9999, measure=False, port=None, **more):
         self.owner(name, idle=idle)
         if not measure:     # the speed test takes a while, so most tests skip it
             write_json(self.folder / name / "speed.json", {f"CPU {newest(BLENDERS)}": 1.0})
-        return self.launch("laptop", "--manager", f"127.0.0.1:{self.port}", "--key", self.config["key"],
+        return self.launch("laptop", "--manager", f"127.0.0.1:{port or self.port}", "--key", self.config["key"],
                            "--name", name, "--home", self.folder / name, name=name,
                            FARM_FAKE_IDLE=str(self.folder / f"{name}.json"), **more)
 
@@ -318,6 +318,52 @@ class WholeFarm(unittest.TestCase):
         # Held would mean that the texture did not travel along.
         self.assertEqual((job["state"], job["name"], job["urgent"], job["stage"], job["warnings"]),
                          ("queued", "texture", True, "preview", []))
+
+    def test_other_internet_connection(self):
+        """The laptop is reached over a slow line that breaks all the time. The line is dead
+        for a while, and in that time the laptop is even switched off once."""
+        self.manager.kill()
+        self.manager.wait()
+        control = self.folder / "line.json"
+
+        def line(up=True):
+            write_json(control, {"up": up, "speed": 3e6, "cut": 7e6})
+
+        line()
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            port = s.getsockname()[1]
+        # Stands in for Tailscale's address, and hides the direct way that only this test has.
+        self.start_manager(FARM_PRIVATE_ADDRESS="127.0.0.1", FARM_ADDRESSES=f"127.0.0.1:{port}")
+        self.running.append(subprocess.Popen(
+            [sys.executable, str(ROOT / "tests/bad_line.py"), str(port), str(self.port), str(control)]))
+        laptop = self.laptop("away", port=port)
+        self.wait(lambda: self.seen("away"), "the laptop")
+        self.assertTrue(self.seen("away")["far"])
+        jid = self.add(120 if WINDOWS else 400, special="heavy")
+        self.assertGreater((self.folder / "heavy.blend").stat().st_size, 15e6)
+        self.wait(lambda: self.job(jid)["done"] >= 2, "two frames", 120)
+
+        line(up=False)
+        time.sleep(1)
+        done = self.job(jid)["done"]
+        box = self.folder / "away/outbox"
+        self.wait(lambda: len(list(box.glob("*.json"))) >= 4, "work without a connection")
+        self.assertEqual(self.job(jid)["done"], done)
+        laptop.kill()
+        laptop.wait()
+        kept = {x.stem.split("-")[2] for x in box.glob("*.json")}
+        self.laptop("away", port=port)
+        time.sleep(2)
+        line()
+        self.finished_well(jid, 24)
+        log = (self.folder / "away.log").read_text()
+        self.assertIn("finished frames from last time", log)
+        began = log[log.index("from last time"):]
+        for frame in kept:      # none of them was rendered twice
+            self.assertNotRegex(began, rf"frame {frame}\b")
+        self.assertEqual(self.job(jid)["shares"], {"away": 24})
+        self.assertEqual(list(box.iterdir()), [])
+        print(f"\n{len(kept)} frames were rendered without a connection and kept")
 
     def test_laptop_updates_itself(self):
         """The manager gets new code. The laptop takes it between two frames."""

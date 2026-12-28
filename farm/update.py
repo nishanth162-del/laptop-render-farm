@@ -12,7 +12,7 @@ from .common import ROOT, log, read_json, remove_tree, replace, sha256, write_js
 # The start files and run.py stay as they are: they are what brings the old version
 # back if a new one does not work.
 FILES = ["farm/__init__.py", "farm/client.py", "farm/common.py", "farm/ed25519.py", "farm/hardware.py",
-         "farm/idle.py", "farm/renderer.py", "farm/unreal.py", "farm/update.py", "farm/worker.py",
+         "farm/idle.py", "farm/outbox.py", "farm/renderer.py", "farm/unreal.py", "farm/update.py", "farm/worker.py",
          "blender_scripts/devices.py", "blender_scripts/render_frames.py",
          "blender_scripts/render_unreal.py", "blender_scripts/speed_test.py"]
 STATE = ROOT / "update" / "state.json"

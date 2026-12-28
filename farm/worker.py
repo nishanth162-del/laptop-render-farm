@@ -11,13 +11,13 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlencode
 
 from . import hardware, idle, unreal, update
-from .client import Client, Refused, Unreachable
+from .client import CalledOff, Client, Refused, Unreachable
 from .common import (DEFAULT_PORT, MAC, PROTOCOL, ROOT, WINDOWS, clean_code, find_blenders, log,
                      newest, read_json, remove_tree, blender_command, quiet_process,
                      unpack_project, write_json)
+from .outbox import Outbox
 from .renderer import Renderer, RenderFailed, Stopped, tie_to_us
 
 KEEP_PROJECTS = 3       # finished projects kept on disk, in case a job is retried
@@ -58,6 +58,8 @@ class Worker:
         self.cooling = False
         self.note = ""
         self.new_version = False
+        self.outbox = Outbox(home / "outbox", client, laptop_id)
+        self.skip = set()       # frames in hand that the manager gave to somebody else
         self.version = (read_json(update.STATE) or {}).get("number", 0)
         self.exit_code = 0
         self.speeds = read_json(home / "speed.json") or {}
@@ -147,7 +149,9 @@ class Worker:
                 log(why)
             self.usable, self.why = usable, why
             # While there is work, do not fall asleep just before the idle time is reached.
-            want = (self.work_waiting and self.settings["mode"] != "paused" and why != "On battery")
+            want = ((self.work_waiting or self.task or self.outbox.items)
+                    and self.settings["mode"] != "paused" and why != "On battery")
+            want = bool(want)
             if want != awake:
                 idle.keep_awake(want)
                 awake = want
@@ -163,11 +167,15 @@ class Worker:
                 reply = self.client.call("POST", "/api/w/beat", {
                     **self.info, "usable": self.usable, "why": self.why, "speed": self.speeds.get(self.device()),
                     "heat": self.heat, "cooling": self.cooling, "note": self.note, "task": task,
+                    "sending": self.outbox.waiting(),
                     "phase": "Cooling down" if self.cooling else self.phase if task else ""})
                 self.settings = reply["settings"]
                 self.work_waiting = reply["work"]
                 if reply["drop"]:
-                    self.not_needed = task
+                    self.not_needed = task and task["frames"][0]
+                self.skip.update(reply.get("skip", []))
+                if reply.get("addresses"):
+                    self.learn(reply["addresses"])
                 self.tidy(reply["jobs"])
                 update.works()
                 self.new_version = (reply["version"] > self.version and update.possible()
@@ -181,12 +189,20 @@ class Worker:
                 self.online = False
             except Unreachable:
                 if self.online is not False:
-                    log("Cannot reach the manager. Still trying.")
+                    log("Cannot reach the manager. Still trying. Finished frames are kept.")
                 self.online = False
-                self.client.find()
+                self.client.reach()
             except Exception as problem:
                 log(f"Unexpected problem: {problem!r}")
             self.quit.wait(3)
+
+    def learn(self, addresses):
+        """Remember every way to the manager, for the next start too."""
+        before = list(self.client.addresses)
+        self.client.learn(addresses)
+        if self.client.addresses != before:
+            saved = read_json(self.home / "join.json") or {}
+            write_json(self.home / "join.json", {**saved, "others": self.client.addresses})
 
     def tidy(self, jobs):
         """Delete copies of projects that the manager no longer needs."""
@@ -202,21 +218,26 @@ class Worker:
 
     def should_stop(self):
         return not self.usable or self.quit.is_set() or (
-            self.task is not None and self.not_needed == self.task)
+            self.task is not None and self.not_needed == self.task["frames"][0])
 
     def project(self, job):
         """Path of the project on this laptop, copied from the manager the first time."""
         folder = self.home / "projects" / f"{job['id']}-{job['sha'][:12]}"
         if not (folder / "ready").exists():
             self.phase = "Copying the project"
-            remove_tree(folder)
-            folder.mkdir(parents=True)
-            package = folder / "package"
+            folder.mkdir(parents=True, exist_ok=True)
+            package = folder / "package"        # what arrived before a restart is still there
             if shutil.disk_usage(folder).free < job["size"] * 3 + (1 << 30):
                 raise RenderFailed("Not enough free disk space for this project.")
-            if not self.client.download(f"/api/w/project/{job['id']}", package,
-                                        lambda: not self.should_stop()):
-                raise Stopped()
+            def progress(part):
+                self.phase = f"Copying the project, {part:.0%}"
+
+            try:
+                if not package.exists():
+                    self.client.download(f"/api/w/project/{job['id']}", package, job["size"], job["sha"],
+                                         lambda: not self.should_stop(), progress)
+            except CalledOff:
+                raise Stopped() from None
             unpack_project(package, job["blend"], folder / "files")
             package.unlink()
             (folder / "ready").touch()
@@ -249,23 +270,9 @@ class Worker:
                                      self.home, self.should_stop)
             self.renderer_for = wanted
         for frame in frames:
-            self.phase = "Rendering"
-            yield frame, *self.renderer.render(frame)
-
-    def deliver(self, job, round_, frame, picture, report):
-        """A finished frame is worth keeping, so keep trying if the network drops."""
-        self.phase = "Sending the frame"
-        path = f"/api/w/frame/{job['id']}/{frame}?" + urlencode({
-            "laptop": self.id, "round": round_, "seconds": f"{report['seconds']:.2f}",
-            "memory": report["memory"], "look": report["look"] or ""})
-        for wait in [2, 5, 10, 20] + [30] * 20:
-            try:
-                self.client.call("POST", path, file=picture, timeout=120)
-                return
-            except Unreachable:
-                if self.quit.wait(wait):
-                    return
-        log(f"Gave up sending frame {frame}.")
+            if frame not in self.skip:
+                self.phase = "Rendering"
+                yield frame, *self.renderer.render(frame)
 
     def give_back(self, job, frames, error=None):
         try:
@@ -339,7 +346,7 @@ class Worker:
                 self.close_renderer()
                 self.measure()
                 continue
-            if not self.work_waiting or self.cooling:
+            if not self.work_waiting or self.cooling or self.outbox.full():
                 self.close_renderer()
                 self.quit.wait(0.5)
                 continue
@@ -354,13 +361,13 @@ class Worker:
                 self.quit.wait(2)
                 continue
             job, left = order["job"], list(order["frames"])
-            self.phase, self.not_needed = "Getting ready", None
+            self.phase, self.not_needed, self.skip = "Getting ready", None, set()
             self.task = {"job": job["id"], "round": order["round"], "frames": left}
             log(f"{job['name']}: frame {left[0]}" + (f" to {left[-1]}" if len(left) > 1 else ""))
             try:
                 for frame, picture, report in self.do(job, list(left)):
-                    self.deliver(job, order["round"], frame, picture, report)
-                    left = left[1:]
+                    self.outbox.put(job["id"], order["round"], frame, picture, report)
+                    left = [n for n in left[left.index(frame) + 1:] if n not in self.skip]
                     if left:
                         self.task = {**self.task, "frames": left}
                         self.phase = "Rendering"
@@ -382,10 +389,11 @@ class Worker:
         self.close_renderer()
 
     def run(self):
+        sender = threading.Thread(target=self.outbox.loop, args=(self.quit, lambda: self.online), daemon=True)
         threads = [threading.Thread(target=self.beat, daemon=True),
                    threading.Thread(target=self.work, daemon=True),
                    threading.Thread(target=self.heat_loop, daemon=True)]
-        for t in threads:
+        for t in [*threads, sender]:
             t.start()
         try:
             self.watch()
@@ -393,6 +401,9 @@ class Worker:
             log("Closing.")
         self.quit.set()
         threads[1].join(15)
+        sender.join(10)
+        if self.outbox.items:
+            log(f"{len(self.outbox.items)} finished frames are kept here and are sent at the next start.")
         try:
             self.client.call("POST", "/api/w/bye", {"id": self.id}, timeout=3)
         except (Refused, Unreachable):
@@ -411,6 +422,8 @@ def pairing(home, args):
     saved = read_json(home / "join.json")
     if packed and (not saved or packed["key"] != saved["key"]):
         return packed
+    if packed and saved:        # a newer download may know another way to the manager
+        saved["others"] = list(dict.fromkeys([*saved.get("others", []), packed["manager"], *packed.get("others", [])]))
     if saved:
         return saved
     print("\nThis laptop has not joined a render farm yet.")
@@ -425,19 +438,21 @@ def join(home, client, pair):
     told = False
     while True:
         try:
-            hello = client.call("GET", "/api/w/hello")
+            hello = client.call("GET", "/api/w/hello", timeout=6)
             break
         except Unreachable:
             if not told:
-                log(f"Looking for the manager at {client.address}. Is it switched on and on the same Wi-Fi?")
+                log(f"Looking for the manager at {', '.join(client.addresses)}. Is it switched on? Laptops on "
+                    "different internet connections both need Tailscale or NetBird to be connected.")
                 told = True
-            client.find()
-            time.sleep(3)
+            if not client.reach():
+                time.sleep(3)
     client.farm_id = hello["farm"]
     # Whoever this laptop first joined is the only one it will ever take updates from.
     maker = pair.get("maker") or hello["maker"]
+    client.learn(hello.get("addresses", []))
     write_json(home / "join.json", {"manager": client.address, "key": client.key,
-                                    "farm": hello["farm"], "maker": maker})
+                                    "farm": hello["farm"], "maker": maker, "others": client.addresses})
     if hello["protocol"] != PROTOCOL:
         number = (read_json(update.STATE) or {}).get("number", 0)
         if update.possible() and hello.get("version", 0) > number and hello["version"] not in update.refused():
@@ -495,7 +510,7 @@ def main():
     if not blenders:
         sys.exit("Blender is not installed on this laptop. Install it from blender.org, then start this again.")
     pair = pairing(home, args)
-    client = Client(pair["manager"], pair["key"], pair.get("farm"))
+    client = Client(pair["manager"], pair["key"], pair.get("farm"), pair.get("others", ()))
     try:
         maker = join(home, client, pair)
     except Refused as problem:

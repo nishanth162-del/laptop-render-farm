@@ -2,14 +2,16 @@
 packs everything into the copy of the scene and sends it to the manager."""
 import json
 import os
+import secrets
 import sys
+import time
 from urllib.parse import urlencode
 
 import bpy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from farm.client import Client, Refused, Unreachable  # noqa: E402
+from farm.client import CalledOff, Client, Refused, Unreachable  # noqa: E402
 from farm.common import read_json, write_json  # noqa: E402
 
 plan = read_json(sys.argv[sys.argv.index("--") + 1])
@@ -20,21 +22,12 @@ def tell(text, **more):
     write_json(os.path.join(folder, "news.json"), {"text": text, **more})
 
 
-def reach(client):
-    """The manager's address may have changed since the add-on was installed."""
-    for attempt in (1, 2):
-        try:
-            return client.call("GET", "/api/w/hello", timeout=8)
-        except Unreachable:
-            if attempt == 2 or not client.find():
-                raise
-
-
 try:
     join = read_json(os.path.join(HERE, "join.json"))
-    client = Client(join["manager"], join["key"], join["farm"])
+    client = Client(join["manager"], join["key"], join["farm"], join.get("others", ()))
     tell("Looking for the farm")
-    reach(client)
+    if not client.reach():
+        raise Unreachable()
     tell("Packing textures")
     bpy.ops.wm.open_mainfile(filepath=plan["copy"], load_ui=False, use_scripts=False)
     for pack in (bpy.ops.file.pack_all, bpy.ops.file.pack_libraries):
@@ -44,11 +37,14 @@ try:
             print(problem)
     bpy.ops.wm.save_as_mainfile(filepath=plan["copy"], compress=True)
     tell("Sending")
-    client.call("POST", "/api/w/submit?" + urlencode({
-        "name": plan["name"], "blender": plan["blender"], "preview": int(plan["preview"]),
-        "urgent": int(plan["urgent"])}), file=plan["copy"], timeout=600)
+    began, once = time.monotonic(), secrets.token_hex(16)
+    client.persist(lambda: client.upload(       # goes on by itself after a dropped connection
+        "/api/w/submit?" + urlencode({
+            "name": plan["name"], "blender": plan["blender"], "preview": int(plan["preview"]),
+            "urgent": int(plan["urgent"]), "once": once}), plan["copy"], lambda part: tell(f"Sending, {part:.0%}")),
+        lambda: time.monotonic() - began < 6 * 3600)
     tell("Sent. Follow it on the farm's web page.", done=True)
-except Unreachable:
+except (Unreachable, CalledOff):
     tell("The manager does not answer. Is it switched on?", error=True)
 except Refused as problem:
     tell(str(problem), error=True)

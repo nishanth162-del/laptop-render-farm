@@ -114,6 +114,22 @@
 
 <dialog id="join">
   <h2>Add a laptop</h2>
+  <form id="join-form">
+    <label class="tick"><input type="radio" name="where" checked> <span>It is on the same Wi-Fi as this computer</span></label>
+    <label class="tick"><input type="radio" name="where" id="join-far"> <span>It is somewhere else, or on another internet connection</span></label>
+  </form>
+  <div id="join-setup" hidden>
+    <p>First connect both laptops with a private network app. It encrypts everything between them, and nobody else can reach them.</p>
+    <ol>
+      <li>On <b>both</b> laptops install <a href="https://tailscale.com/download" target="_blank" rel="noopener">Tailscale</a> or
+        <a href="https://docs.netbird.io/get-started/install" target="_blank" rel="noopener">NetBird</a>, the same one on both.</li>
+      <li>Sign in on both with the <b>same account</b>.</li>
+    </ol>
+    <p id="join-ready" role="status"></p>
+    <p class="quiet">Tailscale's free plan is for non-commercial use. NetBird is free for up to 5 people. With NetBird, turn off
+      Peer Session Expiration under Settings &gt; Authentication on its website, or it asks you to sign in every day.</p>
+    <p>Then:</p>
+  </div>
   <ol>
     <li>Install Blender on that laptop, the same version as here (<b id="join-blender"></b>).</li>
     <li>On that laptop, open <b id="join-url"></b> in a browser and sign in with <b id="join-password"></b>.</li>

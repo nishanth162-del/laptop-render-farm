@@ -12,6 +12,7 @@ from . import looks
 from .common import log, read_json, remove_tree, replace, write_json
 
 AWAY_AFTER = 25         # seconds without a word before a laptop counts as gone
+AWAY_FAR = 150          # more patience over the internet, where connections come and go
 GIVE_UP_FRAME = 3       # failures, on any laptops, before a frame is marked failed
 GIVE_UP_LAPTOP = 3      # failures in a row before a laptop is kept off a job
 PREVIEW_FRAMES = 8
@@ -186,26 +187,58 @@ class Farm:
             before = self.live.get(lid, {})
             self.live[lid] = {"at": now, "usable": news["usable"], "why": news["why"], "task": news["task"],
                               "phase": news["phase"], "heat": news.get("heat") or {},
-                              "cooling": bool(news.get("cooling")), "note": news.get("note", "")}
+                              "cooling": bool(news.get("cooling")), "note": news.get("note", ""),
+                              "far": bool(news.get("far")), "sending": set()}
             if self.live[lid]["cooling"] and not before.get("cooling"):
                 self.alert("problem", f"hot {lid}", f"{laptop['name']} is too hot",
                            "It paused and carries on once it has cooled down.")
-            drop = False
+            drop, skip = False, []
             if news["task"]:
                 task = news["task"]
                 job = self.jobs.get(task["job"])
-                wanted = [n for n in task["frames"] if job and job["round"] == task["round"]
-                          and job["frames"].get(str(n), {}).get("state") == "todo"]
-                if not wanted or job["state"] not in ("queued", "paused"):
+                wanted = self.wanted(task)
+                if task["frames"][0] not in wanted or job["state"] not in ("queued", "paused"):
                     drop = True
-                else:       # also covers a manager that was restarted meanwhile
-                    for n in wanted:
+                else:
+                    if len(wanted) > 1 and self.hand_in(job, lid):
+                        wanted = wanted[:1]
+                    skip = [n for n in task["frames"] if n not in wanted]
+                    for n in skip:
+                        self.loans.pop((job["id"], n, lid), None)
+                    old = before.get("task")
+                    for n in wanted:    # also covers a manager that was restarted meanwhile
+                        if old and old["frames"][0] != task["frames"][0]:
+                            self.loans[(job["id"], n, lid)] = now       # the next one began
                         self.loans.setdefault((job["id"], n, lid), now)
+            for done in news.get("sending", []):        # rendered, and on their way to us
+                for n in self.wanted(done):
+                    self.loans.setdefault((done["job"], n, lid), now)
+                    self.live[lid]["sending"].add((done["job"], n))
             active = [j["id"] for j in self.jobs.values()
                       if j["state"] in ("queued", "paused", "held", "previewed")]
             work = any(j["state"] == "queued" and self.fits(j, lid) for j in self.jobs.values())
-            return {"settings": laptop["settings"], "work": work, "drop": drop,
+            return {"settings": laptop["settings"], "work": work, "drop": drop, "skip": skip,
                     "jobs": [str(x) for x in active]}
+
+    def wanted(self, task):
+        """The frames of this work that nobody has delivered yet."""
+        job = self.jobs.get(task["job"])
+        return [n for n in task["frames"] if job and job["round"] == task["round"]
+                and job["frames"].get(str(n), {}).get("state") == "todo"]
+
+    def hand_in(self, job, lid):
+        """A laptop with work for a while gives back the frames it has not begun when the
+        job is paused, or when something more pressing waits."""
+        if job["state"] == "paused":
+            return True
+        lent = {(x[0], x[1]) for x in self.loans}
+        for other in self.in_order():
+            if other is job:
+                return False
+            if other["state"] == "queued" and self.fits(other, lid) and any(
+                    f["state"] == "todo" and (other["id"], int(n)) not in lent for n, f in other["frames"].items()):
+                return True
+        return False
 
     def gone(self, lid):
         with self.lock:
@@ -280,7 +313,7 @@ class Farm:
         for lid, news in self.live.items():
             if lid == without or not news["usable"] or news["cooling"] or not self.fits(job, lid):
                 continue
-            holding = [x for x in self.loans if x[2] == lid]
+            holding = [x for x in self.loans if x[2] == lid and x[:2] not in news["sending"]]
             if any(x[0] != job["id"] for x in holding):
                 continue        # busy with something else
             pace = self.expect(job, lid)
@@ -351,11 +384,18 @@ class Farm:
         return None
 
     def batch(self, job, free, lid):
-        """Blender takes one frame at a time. Unreal starts slowly, so it gets a run of
-        about ten minutes of neighbouring frames."""
+        """Blender takes one frame at a time on the same network. Unreal starts slowly, so
+        it gets a run of about ten minutes of neighbouring frames."""
+        pace = self.expect(job, lid)
         if job["kind"] != "unreal":
-            return [int(free[0])]
-        size = min(300, max(10, round(600 / (self.expect(job, lid) or 12))))
+            if not self.live[lid]["far"] or not pace:
+                return [int(free[0])]
+            # Over the internet, work for a while ahead, so that a dropped connection does
+            # not stop the render: an hour when it is the only laptop, else five minutes.
+            crew = max(1, len(self.crew(job)))
+            size = min(200 if crew == 1 else 20, int((3600 if crew == 1 else 300) / pace), -(-len(free) // crew))
+            return [int(n) for n in free[:max(1, size)]]
+        size = min(300, max(10, round(600 / (pace or 12))))
         run = [int(free[0])]
         for n in free[1:size]:
             if int(n) != run[-1] + job["range"][2]:
@@ -383,10 +423,19 @@ class Farm:
             if f["state"] != "todo" or len(holders) > 1 or holders[0][0] == lid or lid in f["bad"]:
                 continue
             who, since = holders[0]
+            sending = self.live.get(who, {}).get("sending", set())
+            if (job["id"], int(n)) in sending:
+                continue
+            place = sum(h[0][0] == who and int(m) < int(n) and (job["id"], int(m)) not in sending
+                        for m, h in lent.items())       # frames it does before this one
             spent = now - since
             theirs = self.expect(job, who) if who in self.laptops else None
             if theirs:
-                left = max(theirs - spent, spent - theirs)      # overdue counts as late
+                left = theirs * (place + 1) - spent
+                if not place:
+                    left = max(left, -left)             # overdue counts as late
+            elif place:
+                left = usual or spent
             elif usual:
                 left = spent if spent > usual * 1.5 else 0
             else:       # nothing to compare yet: go by the speed test, or by having a card
@@ -534,7 +583,8 @@ class Farm:
         """Every couple of seconds: notice laptops that vanished and jobs that are stuck."""
         now = time.time()
         with self.lock:
-            for lid in [x for x, news in self.live.items() if now - news["at"] > AWAY_AFTER]:
+            for lid in [x for x, news in self.live.items()
+                        if now - news["at"] > (AWAY_FAR if news["far"] else AWAY_AFTER)]:
                 name = self.name(lid)
                 if any(x[2] == lid for x in self.loans):
                     self.alert("problem", f"gone {lid}", f"{name} dropped out",
@@ -545,8 +595,8 @@ class Farm:
             for loan, since in list(self.loans.items()):
                 news = self.live.get(loan[2])
                 task = news and news["task"]
-                if not news or (now - since > 15 and news["at"] > since + 10 and not (
-                        task and task["job"] == loan[0] and loan[1] in task["frames"])):
+                if not news or (now - since > 15 and news["at"] > since + 10 and loan[:2] not in news["sending"]
+                                and not (task and task["job"] == loan[0] and loan[1] in task["frames"])):
                     del self.loans[loan]
             for job in self.jobs.values():
                 why = self.stuck(job)
@@ -641,7 +691,8 @@ class Farm:
                     "speed": laptop["speed"] / slowest if laptop.get("speed") else None,
                     "online": bool(news), "usable": bool(news and news["usable"]),
                     "heat": news["heat"] if news else {}, "cooling": bool(news and news["cooling"]),
-                    "note": news["note"] if news else "",
+                    "note": news["note"] if news else "", "far": bool(news and news["far"]),
+                    "sending": len(news["sending"]) if news else 0,
                     "why": news["why"] if news else "Not connected", "task": task})
             laptops.sort(key=lambda x: (not x["online"], x["name"].lower()))
         return {"jobs": jobs, "laptops": laptops,
