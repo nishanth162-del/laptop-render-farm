@@ -14,7 +14,9 @@ It is made for **Blender** (Cycles and EEVEE). Unreal Engine is an [optional ext
 
 ## Set it up (Windows)
 
-You need [Blender](https://www.blender.org/download/) on every laptop, **the same version everywhere** (for example 5.0 on all). Use the installer from blender.org, not the Microsoft Store. Nothing else has to be installed. All laptops must be on the same Wi-Fi or cable network.
+You need [Blender](https://www.blender.org/download/) on every laptop, **the same version everywhere** (for example 5.0 on all). Use the installer from blender.org, not the Microsoft Store. Nothing else has to be installed when all laptops are on the same Wi-Fi or cable network.
+
+**Are they on different internet connections?** Follow [Laptops in different places](#laptops-in-different-places) instead of the steps here.
 
 ### 1. The manager
 
@@ -43,6 +45,45 @@ To have the app start by itself after signing in to Windows, double-click **Star
 3. For a quick test, choose **Render: Always** for a laptop, so you do not have to wait 5 minutes.
 
 Frames and videos are in the `LaptopRenderFarm` folder in your user folder on the manager, and can be downloaded from the web page.
+
+## Laptops in different places
+
+For example, one laptop holds the project and another one, on its own internet connection, does all the rendering. A private network app connects them. It gives each laptop a fixed address that only your own laptops can reach, and encrypts everything between them. You do not have to change anything in a router, and it works on a phone hotspot too.
+
+Choose one, the same for both laptops:
+
+- **[Tailscale](https://tailscale.com/download)** is the simplest. Its free plan is [for non-commercial use](https://tailscale.com/pricing?plan=personal).
+- **[NetBird](https://docs.netbird.io/get-started/install)** is [free for up to 5 people](https://netbird.io/pricing), also for small teams. On its website, turn off **Settings > Authentication > Peer Session Expiration**, or it asks you to sign in again [every 24 hours](https://docs.netbird.io/manage/settings/enforce-periodic-user-authentication).
+
+### On both laptops
+
+1. Install the app you chose, and sign in with the **same account** on both.
+2. Install the same version of Blender from blender.org.
+
+### On the laptop with the project
+
+1. On this GitHub page press **Code > Download ZIP**, then right-click the zip and choose **Extract All**.
+2. Double-click **Start-Manager**. When the Windows firewall asks, allow **Private networks**.
+3. Look at the line **From anywhere else** in its window. It shows an address that starts with `http://100.` and, further down, a password. If it says that the app is not connected, open the app and sign in.
+
+Do not run Start-Laptop here if the other laptop should do all the rendering. Keep this laptop on and connected while it renders.
+
+### On the laptop that renders
+
+1. Open that `http://100.` address in a browser and sign in with the password.
+2. Press **Add a laptop > Download the laptop app**, and extract the zip.
+3. Double-click **Start-Laptop** and leave its window open.
+
+Then, on the web page, set that laptop to **Render: Always**, so it does not wait until nobody uses it. Add your `.blend` and press **Quick preview first**. If a Python script makes your scene, run it in Blender first and save the result as a `.blend`.
+
+### When the connection is slow or drops
+
+- Large projects and frames travel in small pieces. After a break the copy goes on where it was, also after a restart.
+- The rendering laptop gets work for up to an hour ahead, so it goes on without a connection. Finished frames wait on its disk until they have arrived, even if it is switched off in between.
+- A laptop that stays away for more than two and a half minutes gets a mark on the web page, and its frames may go to another laptop.
+- The project is copied once. After that, only finished frames are sent. A Full HD frame is often 2 to 5 MB.
+
+The same setup works at home: laptops use the home network when they find each other there, and the private network otherwise.
 
 ## What else it can do
 
@@ -82,20 +123,20 @@ You can ignore this if you use Blender. Nothing about Unreal shows on the web pa
 
 ## Safety
 
-This is made for a home network. Do not open its port to the internet.
+This is made for your home network and a private network app. Do not open its port to the internet. The manager answers only your home network and the app's own addresses.
 
 - A laptop can only join with the join code inside its download. Laptops and manager sign everything they send each other with it, so neither can be impersonated, and changed files are refused.
 - The web page needs the password. Ten wrong tries lock it for five minutes.
 - Laptops only take a new version of the app from the manager they joined. The manager signs it with a private key that never leaves it, so the join code alone is not enough to send them one.
 - Phone alerts pass through ntfy's public server and hold the names of your renders and laptops. They are off until you turn them on.
-- The traffic itself is not encrypted. Someone who is already on your Wi-Fi and knows how to listen could see your project, and the join code while the laptop app is being downloaded.
+- Tailscale and NetBird encrypt the traffic. On the same Wi-Fi without them it is not encrypted. Someone who is already on your Wi-Fi and knows how to listen could see your project, and the join code while the laptop app is being downloaded.
 - To change the password and join code, close the manager, delete `config.json` in the `LaptopRenderFarm` folder, and start it again. Every laptop then needs a new download, and Blender the new add-on.
 
 ## If something is wrong
 
 | What you see | What to do |
 | --- | --- |
-| A laptop cannot open the web page | Is it on the same network? On the manager, search Windows for **Allow an app through Windows Firewall** and tick **Private** for `python.exe`. Also check that your Wi-Fi is not set to Public: **Settings > Network & internet > Wi-Fi > (your network) > Private network**. Some guest Wi-Fi networks keep devices apart. |
+| A laptop cannot open the web page | First try **Fix-Firewall** in the manager's folder: double-click it, allow the change, and start the manager again. In different places: is Tailscale or NetBird connected on both laptops, with the same account? On the same Wi-Fi: on the manager, search Windows for **Allow an app through Windows Firewall** and tick **Private** for `python.exe`. Also check that your Wi-Fi is not set to Public: **Settings > Network & internet > Wi-Fi > (your network) > Private network**. Some guest Wi-Fi networks keep devices apart. |
 | "This job needs Blender 5.0 and no connected laptop has it" | Install that version. Several versions can be installed side by side. |
 | "Every connected laptop failed" | The reason is shown under the job. Update the graphics driver if it mentions the driver, then press **Try again**. |
 | "This scene is too big for every connected laptop" | Tick **Processor only** for a laptop with plenty of normal memory, or make the textures smaller. |
@@ -104,7 +145,7 @@ This is made for a home network. Do not open its port to the internet.
 
 ## For developers
 
-Python standard library only. `farm/jobs.py` decides who renders what, `farm/manager.py` is the web server, `farm/worker.py` the laptop app, `blender_scripts/` runs inside Blender, and `blender_addon/` is the button. Files that laptops need must be listed in `farm/update.py`.
+Python standard library only. `farm/jobs.py` decides who renders what, `farm/manager.py` is the web server, `farm/worker.py` the laptop app, `farm/client.py` and `farm/outbox.py` move files over bad connections, `blender_scripts/` runs inside Blender, and `blender_addon/` is the button. Files that laptops need must be listed in `farm/update.py`.
 
 ```
 python -m unittest tests.test_rules      # seconds, no Blender needed
